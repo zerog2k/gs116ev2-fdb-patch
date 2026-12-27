@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Synthetic tests for handler build, descriptor patch, and verifier."""
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import synthetic_fixture as sf
+
+fwimage = sf.fwimage
+import build_patch  # noqa: E402
+import verify_patch  # noqa: E402
+
+
+class PatchSyntheticTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory(prefix="gs116-synth-")
+        cls.tmp = Path(cls._td.name)
+        cls.world = sf.make_synthetic_world(cls.tmp)
+        cls.manifest = cls.world["manifest"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+
+    def test_handler_build_deterministic(self):
+        w = self.world
+        self.assertIn("handler exact size = 0x2d8 (728 bytes)",
+                      w["handler_stdout"])
+        self.assertEqual(len(w["handler"]), 728)
+        self.assertEqual(len(w["handler"]) % 4, 0)
+        self.assertEqual(
+            fwimage.sha256_bytes(w["handler"]),
+            self.manifest["handler_sha256"])
+        second, _ = sf.build_test_handler(self.tmp / "handler2" /
+                                          "fdb_tlv_get.bin")
+        self.assertEqual(second, w["handler"])
+        od = (self.tmp / "handler" / "fdb_tlv_get.objdump.txt").read_text()
+        self.assertIn("c0164a00 <fdb_tlv_get>:", od)
+        self.assertIn("jal", od)
+
+    def test_build_patch_end_to_end(self):
+        w = self.world
+        result = build_patch.build_patch(
+            w["stock_outer"], w["stock_inner"], w["handler"],
+            self.manifest)
+        self.assertEqual(result["patched_inner"], w["patched_inner"])
+        self.assertEqual(result["patched_outer"], w["patched_outer"])
+
+        desc_off = fwimage.mconst(self.manifest, "descriptor_offset")
+        self.assertEqual(
+            w["patched_inner"][desc_off:desc_off + 16].hex(),
+            "0015004001000000c0164a0000000000")
+        handler_off = fwimage.mconst(self.manifest, "handler_offset")
+        stock_len = len(w["stock_inner"])
+        self.assertEqual(
+            w["patched_inner"][stock_len:handler_off],
+            b"\x00" * (handler_off - stock_len))
+        self.assertEqual(
+            w["patched_inner"][handler_off:handler_off + len(w["handler"])],
+            w["handler"])
+
+        info = fwimage.verify_image_header(
+            w["patched_inner"], "patched inner")
+        self.assertEqual(info["image_length"], len(w["patched_inner"]) - 0x100)
+        outer_info = fwimage.verify_image_header(
+            w["patched_outer"], "patched outer",
+            max_payload_len=fwimage.mconst(
+                self.manifest, "max_outer_image_length"))
+        self.assertEqual(outer_info["fields"]["version"], "2.6.0.50p1")
+        meta = fwimage.parse_gzip_header(w["patched_outer"][0x100:])
+        self.assertEqual(meta["mtime"], 0x64522593)
+        self.assertEqual(meta["filename"], b"elite.bin")
+
+        # Exact inner/outer diff boundaries.
+        allowed_inner = (
+            set(range(0x74, 0x79)) | set(range(0xDE, 0x100))
+            | set(range(desc_off, desc_off + 16)))
+        diffs = [i for i in range(stock_len)
+                 if w["stock_inner"][i] != w["patched_inner"][i]]
+        self.assertTrue(diffs)
+        self.assertEqual([i for i in diffs if i not in allowed_inner], [])
+        allowed_outer = (
+            set(range(0x10, 0x30)) | set(range(0x74, 0x79))
+            | set(range(0xDE, 0x100)))
+        odiffs = [i for i in range(0x100)
+                  if w["stock_outer"][i] != w["patched_outer"][i]]
+        self.assertTrue(odiffs)
+        self.assertEqual([i for i in odiffs if i not in allowed_outer], [])
+
+    def test_build_patch_cli_outputs(self):
+        w = self.world
+        manifest_path = self.tmp / "synthetic_manifest.json"
+        manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        out_dir = self.tmp / "cli_out"
+        (self.tmp / "stock_outer.bin").write_bytes(w["stock_outer"])
+        (self.tmp / "stock_inner.bin").write_bytes(w["stock_inner"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = build_patch.main([
+                "--manifest", str(manifest_path),
+                "--stock-outer", str(self.tmp / "stock_outer.bin"),
+                "--stock-inner", str(self.tmp / "stock_inner.bin"),
+                "--out-dir", str(out_dir),
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            (out_dir / "patched_elite.bin").read_bytes(), w["patched_inner"])
+        self.assertEqual(
+            (out_dir / "patched_update-2.6.0.50p1.bin").read_bytes(),
+            w["patched_outer"])
+        self.assertEqual(
+            (out_dir / "patched_update.bin").read_bytes(), w["patched_outer"])
+        self.assertTrue((out_dir / "handler" / "fdb_tlv_get.bin").is_file())
+
+    def test_build_patch_rejects_bad_inputs(self):
+        w = self.world
+        bad = bytearray(w["stock_outer"])
+        bad[-1] ^= 1
+        with self.assertRaises(fwimage.FirmwareError):
+            build_patch.build_patch(
+                bytes(bad), w["stock_inner"], w["handler"], self.manifest)
+        bad_inner = bytearray(w["stock_inner"])
+        bad_inner[0x200] ^= 1
+        with self.assertRaises(fwimage.FirmwareError):
+            build_patch.build_patch(
+                w["stock_outer"], bytes(bad_inner), w["handler"],
+                self.manifest)
+        bad_handler = bytearray(w["handler"])
+        bad_handler[0] ^= 1
+        with self.assertRaises(fwimage.FirmwareError):
+            build_patch.build_patch(
+                w["stock_outer"], w["stock_inner"], bytes(bad_handler),
+                self.manifest)
+        wrong_expected = copy.deepcopy(self.manifest)
+        wrong_expected["patched_update_sha256"] = "0" * 64
+        with self.assertRaises(fwimage.FirmwareError):
+            build_patch.build_patch(
+                w["stock_outer"], w["stock_inner"], w["handler"],
+                wrong_expected)
+
+    def test_verifier_accepts_synthetic_world(self):
+        w = self.world
+        v = verify_patch.Verifier(verbose=False)
+        verify_patch.verify_all(
+            w["stock_outer"], w["stock_inner"], w["patched_inner"],
+            w["patched_outer"], w["handler"], w["expected"], v=v,
+            run_emulation=False)
+        self.assertGreater(v.pass_count, 100)
+
+    def test_verifier_rejects_tampering(self):
+        w = self.world
+        exp = copy.deepcopy(w["expected"])
+        # Tampered stock outer hash/header.
+        bad_stock = bytearray(w["stock_outer"])
+        bad_stock[-1] ^= 1
+        with self.assertRaises(verify_patch.VerificationError):
+            verify_patch.verify_all(
+                bytes(bad_stock), w["stock_inner"], w["patched_inner"],
+                w["patched_outer"], w["handler"], exp,
+                v=verify_patch.Verifier(verbose=False), run_emulation=False)
+
+        # Tampered patched inner handler with recomputed header and updated
+        # expected inner hash: still rejected (handler embedded mismatch).
+        handler_off = fwimage.mconst(self.manifest, "handler_offset")
+        bad_inner = bytearray(w["patched_inner"])
+        bad_inner[handler_off + 8] ^= 1
+        fwimage.update_image_header(bad_inner)
+        exp2 = copy.deepcopy(exp)
+        exp2["patched_inner_sha256"] = fwimage.sha256_bytes(bytes(bad_inner))
+        with self.assertRaises(verify_patch.VerificationError):
+            verify_patch.verify_all(
+                w["stock_outer"], w["stock_inner"], bytes(bad_inner),
+                w["patched_outer"], w["handler"], exp2,
+                v=verify_patch.Verifier(verbose=False), run_emulation=False)
+
+        # Tampered outer version with recomputed header and updated expected
+        # outer hash: still rejected by version check.
+        bad_outer = bytearray(w["patched_outer"])
+        bad_outer[0x10:0x30] = b"2.6.0.50p2".ljust(0x20, b"\x00")
+        fwimage.update_image_header(
+            bad_outer,
+            max_payload_len=fwimage.mconst(
+                self.manifest, "max_outer_image_length"))
+        exp3 = copy.deepcopy(exp)
+        exp3["patched_update_sha256"] = fwimage.sha256_bytes(bytes(bad_outer))
+        with self.assertRaises(verify_patch.VerificationError):
+            verify_patch.verify_all(
+                w["stock_outer"], w["stock_inner"], w["patched_inner"],
+                bytes(bad_outer), w["handler"], exp3,
+                v=verify_patch.Verifier(verbose=False), run_emulation=False)
+
+        # Tampered descriptor (write flag changed) with recomputed header.
+        desc_off = fwimage.mconst(self.manifest, "descriptor_offset")
+        bad_desc_inner = bytearray(w["patched_inner"])
+        bad_desc_inner[desc_off + 4] = 0x02
+        fwimage.update_image_header(bad_desc_inner)
+        exp4 = copy.deepcopy(exp)
+        exp4["patched_inner_sha256"] = fwimage.sha256_bytes(
+            bytes(bad_desc_inner))
+        with self.assertRaises(verify_patch.VerificationError):
+            verify_patch.verify_all(
+                w["stock_outer"], w["stock_inner"], bytes(bad_desc_inner),
+                w["patched_outer"], w["handler"], exp4,
+                v=verify_patch.Verifier(verbose=False), run_emulation=False)
+
+    def test_verifier_cli_rejects_tampered_file(self):
+        w = self.world
+        manifest_path = self.tmp / "cli_verify_manifest.json"
+        manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        paths = self.tmp / "cli_verify"
+        paths.mkdir(exist_ok=True)
+        (paths / "stock_outer.bin").write_bytes(w["stock_outer"])
+        (paths / "stock_inner.bin").write_bytes(w["stock_inner"])
+        (paths / "patched_inner.bin").write_bytes(w["patched_inner"])
+        bad_outer = bytearray(w["patched_outer"])
+        bad_outer[0x10:0x30] = b"2.6.0.50p2".ljust(0x20, b"\x00")
+        fwimage.update_image_header(
+            bad_outer,
+            max_payload_len=fwimage.mconst(
+                self.manifest, "max_outer_image_length"))
+        (paths / "patched_outer.bin").write_bytes(bytes(bad_outer))
+        (paths / "handler.bin").write_bytes(w["handler"])
+        proc = subprocess.run([
+            sys.executable, str(sf.SCRIPTS_DIR / "verify_patch.py"),
+            "--manifest", str(manifest_path),
+            "--stock-outer", str(paths / "stock_outer.bin"),
+            "--stock-inner", str(paths / "stock_inner.bin"),
+            "--patched-inner", str(paths / "patched_inner.bin"),
+            "--patched-outer", str(paths / "patched_outer.bin"),
+            "--handler", str(paths / "handler.bin"),
+            "--quiet",
+        ], capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

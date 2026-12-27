@@ -1,0 +1,16 @@
+build/
+cache/
+dist/
+out/
+*.bin
+*.zip
+*.gz
+*.elf
+*.o
+*.cfg
+webpass
+websession*
+console_log*
+flash-dump*
+__pycache__/
+*.pyc
