@@ -14,11 +14,18 @@ built and verified locally, back up the full 4 MiB flash first
 cookies, serial numbers, or real MAC lists. Examples below use placeholders
 `<switch-ip>`, `<password>`, `<serial-device>`, and `aa:bb:cc:dd:ee:ff`.
 
-## UART console
+## UART console (optional; may require board rework)
+
+**Hardware access note (observed by the author on his GS116Ev2):** the PCB has
+unpopulated sites for a UART-to-RS232 converter IC (likely a MAX3232). UART
+access therefore may require SMD soldering/board-rework skills and may not be
+practical. UART access is probably **not necessary** for normal use. For
+experimentation and development, being able to re-program the SPI flash (for
+example with an 8-pin SOIC clip or programmer) is likely more useful.
 
 In the reference lab the switch console was on `/dev/ttyUSB2` at **115200
-8N1** (no flow control). Connect a 3.3 V USB-UART adapter to the board's
-console header, open the device, and reset/power-cycle to watch the boot. The
+8N1** (no flow control). If a UART console has been wired, connect a 3.3 V
+USB-UART adapter, open the device, and reset/power-cycle to watch the boot. The
 application CLI prompt is `Switch>`; the loader prompt is `loader>` (enter it
 by sending Ctrl-C during the short boot countdown printed as
 `Press ctrl+c to enter into command line`).

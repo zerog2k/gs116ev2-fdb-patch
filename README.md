@@ -36,9 +36,14 @@ committing serials, MACs, passwords, cookies, console logs, or config backups.
 ## Warning: bricking risk
 
 Flashing modified firmware is unsupported by Netgear and can brick the switch.
-Always make a full 4 MiB flash backup and have physical UART and external SPI
-recovery available before flashing. Do not flash an image built for a different
-hardware revision or stock version. Read [docs/recovery.md](docs/recovery.md)
+Always make a full 4 MiB flash backup and have external SPI recovery available
+before flashing (for example, a clip/programmer for the 8-pin SOIC flash).
+UART access may require board rework: on the author's GS116Ev2 the PCB has
+unpopulated sites for a UART-to-RS232 converter IC (likely a MAX3232), so
+accessing the console may need SMD soldering skills. UART access is probably
+not necessary for normal use; direct SPI flash programming is the more useful
+experimentation/development capability. Do not flash an image built for a
+different hardware revision or stock version. Read [docs/recovery.md](docs/recovery.md)
 before touching a live switch.
 
 ## Quick facts

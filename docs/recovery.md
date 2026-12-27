@@ -5,8 +5,13 @@ Related: [firmware format](firmware-format.md) · [build](build.md) ·
 
 **No guarantee:** modifying switch firmware is unsupported by Netgear. A
 mistake can brick the switch, void warranty, or make it unbootable over the
-network. Make a verified full flash backup and have physical UART and external
-SPI recovery ready **before** flashing anything. Read this entire page first.
+network. Make a verified full flash backup and have external SPI recovery ready
+**before** flashing anything. UART access may require board rework: on the
+author's GS116Ev2 the PCB has unpopulated sites for a UART-to-RS232 converter
+IC (likely a MAX3232), so access may need SMD soldering skills. UART access is
+probably not necessary for normal use; direct SPI flash access (for example, an
+8-pin SOIC clip/programmer) is the useful path for experimentation,
+development and recovery. Read this entire page first.
 
 ## 1. Full 4 MiB flash backup first
 
@@ -118,8 +123,11 @@ flash.
 
 ## 4. UART bootloader prompt
 
-If the loader is intact, UART access can often recover a bad application
-image:
+**Hardware caveat:** on the author's GS116Ev2, the PCB sites for a
+UART-to-RS232 converter IC (likely a MAX3232) are unpopulated, so UART access
+may require SMD soldering/board rework and may not be practical. UART access is
+probably not necessary for normal use; if it is available and the loader is
+intact, it can often recover a bad application image:
 
 - Console: `/dev/ttyUSB2` in the reference lab, **115200 8N1** (use your own
   `<serial-device>`), no flow control.
@@ -142,9 +150,10 @@ If the loader or control block is corrupted, or the switch does not reach the
 `loader>` prompt, network/UART recovery is no longer reliable and you need
 physical SPI access:
 
-1. Identify the 4 MiB SPI flash (reference flash ID `0xef4016`); use an
-   external SPI programmer (e.g. clip or desoldered chip) with stable 3.3 V
-   power. Avoid powering the board and programmer against each other; follow
+1. Identify the 4 MiB SPI flash (reference flash ID `0xef4016`; an 8-pin SOIC
+   device); use an external SPI programmer (e.g. SOIC-8 clip or desoldered
+   chip) with stable 3.3 V power. This same access is the most practical way
+   to experiment with or develop the firmware without UART board rework. Avoid powering the board and programmer against each other; follow
    your programmer's isolation instructions.
 2. Read and verify the current chip (full 4 MiB), then write the previously
    saved raw 4 MiB backup image back to the chip. Do not write a logical

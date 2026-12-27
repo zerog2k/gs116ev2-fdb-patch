@@ -53,7 +53,11 @@ cookies; tests use synthetic placeholder tokens only.
 
 The UART console (`115200 8N1`) gives access to the `Switch>` CLI, including
 debug/diagnostic commands and switch configuration changes, and Ctrl-C during
-boot gives the `loader>` command line. The web `/config/debug.htm` page calls
+boot gives the `loader>` command line. On the author's GS116Ev2, the PCB has
+unpopulated sites for a UART-to-RS232 converter IC (likely a MAX3232), so UART
+access itself may require SMD soldering skills; UART access is probably not
+necessary for normal use, while direct 8-pin SOIC SPI flash access is useful
+for experimentation and development. The web `/config/debug.htm` page calls
 the same CLI dispatcher, though CLI output goes only to UART. Physical access
 to the serial header therefore can reconfigure or brick the switch; secure the
 device physically, avoid leaving a UART adapter connected unattended, and do
