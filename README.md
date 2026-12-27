@@ -130,6 +130,7 @@ tests/                   # synthetic header and handler tests
 docs/                    # documentation
 ```
 
-No license has been selected yet; see
-[docs/security-and-licensing.md](docs/security-and-licensing.md). A license
-should be chosen before public distribution.
+This repository's own code and documentation are licensed under the MIT
+License (see `LICENSE`). Netgear firmware is not included and remains under
+Netgear's own terms; see
+[docs/security-and-licensing.md](docs/security-and-licensing.md).

@@ -79,12 +79,11 @@ switch, data/configuration loss, or violating support terms. You are solely
 responsible for backing up the device and for any recovery. See
 [recovery.md](recovery.md).
 
-## License placeholder
+## License
 
-**No license has been selected for our own source code yet.** Add an explicit
-`LICENSE` file (for example MIT, Apache-2.0, or GPL-3.0-compatible, depending
-on your goals and any obligations from referenced components) before public
-distribution. Until a license is chosen, do not assume permission to copy,
-modify, or redistribute this repository's original source and documentation.
-Third-party tools/libraries listed in [build.md](build.md) remain under their
-own licenses.
+Our own source code and documentation in this repository are licensed under
+the **MIT License** (see the repository root `LICENSE` file, copyright 2026
+Jens J.). Netgear firmware is not included in this repository, and third-party
+tools/libraries listed in [build.md](build.md) remain under their own licenses.
+The MIT license does not apply to Netgear firmware, which users must obtain
+from Netgear under Netgear's own terms.
