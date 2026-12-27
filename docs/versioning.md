@@ -1,11 +1,22 @@
-# Version strings and the `2.6.0.50p1` decision
+# Version strings and the `2.6.0.50p2` auth-required revision
 
 Related: [firmware format](firmware-format.md) · [patching guide](patching-guide.md) ·
 [protocol](protocol.md) · [live testing](live-testing.md)
 
-The patched firmware uses the custom version **`2.6.0.50p1`**. This document
-records how version strings are read on the GS116Ev2 and the live tests that
-led to that choice.
+The patched firmware uses the custom version **`2.6.0.50p2`** (patch serial
+2). This document records how version strings are read on the GS116Ev2, the
+live tests that established the 10-character `p1` format, and why p2 is the
+auth-required revision.
+
+## p2 revision (current): auth-v2 required for TLV `0x0015`
+
+`p2` is the **auth-required** patch revision: the FDB TLV `0x0015` request is
+now 10 bytes (`u16 start` + 8-byte NSDP auth-v2 token) and the handler calls
+the firmware auth handler `0xc0045764` before using the cursor. `p1` (the
+unauthenticated FDB TLV) remains on the prior branch/commit as rollback
+history. Both names are 10 characters, so `2.6.0.50p2` has the same complete
+web-UI display length as the live-tested `p1` format; the live display test
+below was performed with `p1`, and `p2` was chosen to preserve that length.
 
 ## Where the displayed version comes from
 
@@ -59,7 +70,7 @@ web UI:     sysGeneInfor shows '2.6.0.50-p'  (truncated to 10 bytes)
 TLV `0x0015` still worked after boot. The truncation is purely the web copy
 limit; boot and NSDP displayed the full version.
 
-### Test 2: `2.6.0.50p1` (accepted)
+### Test 2: `2.6.0.50p1` (accepted; prior revision history)
 
 ```text
 boot log:   image_version:2.6.0.50p1
@@ -71,12 +82,15 @@ web UI:     sysGeneInfor shows '2.6.0.50p1'  (complete)
 
 The FDB TLV worked after boot (46 records at that check; the learned table
 size changes over time). `2.6.0.50p1` is exactly 10 characters and was
-live-tested to display fully in web UI, boot log, and NSDP.
+live-tested to display fully in web UI, boot log, and NSDP; `2.6.0.50p2`
+keeps the same 10-character format.
 
 ## Decision
 
-- Use **`2.6.0.50p1`** as the custom version for patch revision 1.
-- Use `2.6.0.50p2`, `2.6.0.50p3`, ... for later revisions; keep the suffix
+- Use **`2.6.0.50p2`** as the custom version for patch revision 2
+  (auth-required FDB TLV). `2.6.0.50p1` is retained as the previous
+  unauthenticated revision and history in this document.
+- Use `2.6.0.50p3`, `2.6.0.50p4`, ... for later revisions; keep the suffix
   short so the total stays **<= 10 characters** if the web UI must show the
   complete version. Longer strings still work in boot/NSDP but are truncated
   in the web UI.
@@ -85,7 +99,7 @@ live-tested to display fully in web UI, boot log, and NSDP.
   `0x100`, gzip filename `elite.bin`, and recompute all validation fields.
 - Pin the chosen values in `firmware/manifest.json` (`stock_version`,
   `patched_version`, optional `patch_serial`) and name generated local files
-  accordingly, e.g. `build/patched_update-2.6.0.50p1.bin`.
+  accordingly, e.g. `build/patched_update-2.6.0.50p2.bin`.
 
 ## Active-image identity
 

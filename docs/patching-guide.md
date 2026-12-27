@@ -21,11 +21,12 @@ linker script `src/link.ld`; the stock binary is never committed.
 | NSDP TLV descriptor table | `0xc00a4a20` | `0xa4a20` | 62 × 16-byte entries; lookup limit `0x3e` |
 | NSDP descriptor lookup | `0xc0049438` | `0x49438` | scans at most 62 entries (`slti ...,0x3e`) |
 | NSDP get dispatch | `0xc0043280` | `0x43280` | checks descriptor flags/get_type |
+| NSDP TLV `0x001a` auth handler | `0xc0045764` | `0x45764` | validates 8-byte auth-v2 token (a0=&u16 len, a1=token); 0x0d wrong / 0x0e lockout |
 | `__tlv_get_one` | `0xc0042ecc` | `0x42ecc` | `get_type=0` single-value dispatch, 0x40-byte output buffer |
 | NSDP TLV append | `0xc0042d20` | `0x42d20` | appends `u16 id, u16 len, value` |
 | NSDP response buffer cap | `0x5c0` | — | passed at `0xc0050a04`/`0xc0050a08`, `0xc0044018`/`0xc0044044` |
 | Descriptor entry 20 | `0xc00a4b60` | `0xa4b60` | TLV `0x0015`, repurposed as read-only FDB get |
-| Patched FDB handler | `0xc0164a00` | `0x164a00` | 728 bytes (`0x2d8`), name `fdb_tlv_get` |
+| Patched FDB handler | `0xc0164a00` | `0x164a00` | 760 bytes (`0x2f8`), name `fdb_tlv_get` |
 | CLI dispatcher | `0xc0032820` | `0x32820` | top-level serial/web-debug CLI |
 | UART output | `0xc0013200` | `0x13200` | polls `0xb8060014`, writes bytes to `0xb8060000` |
 | Web debug handler | `0xc00270d0` | `0x270d0` | `/config/debug.htm`, `submitId=debug`, field `debugCmd` |
@@ -67,12 +68,15 @@ the descriptor's get handler with the MIPS o32 ABI:
   and result bytes to `$a2`); nonzero is a TLV error code
 
 The handler preserves `$s0-$s7` and `$ra`, uses a `0x90`-byte stack frame, has
-no `$gp`/GOT assumptions, and does not modify the request buffer. Handler
-return `2` for invalid request length maps through `__tlv_get_one` /
-`get_dispatch` to NSDP result **`0x0200`** with blamed TLV `0x0015` (derived
-from disassembly/protocol convention, not live-tested). A missing get handler
-(in stock firmware, descriptor flags `0x02`, no handler) produces result
-`0x0300`.
+no `$gp`/GOT assumptions, and does not modify the request buffer. It calls the
+existing firmware auth handler at `0xc0045764` with `a0 = &u16 auth_len (8)` at
+`sp+0x88` and `a1 = request value + 2` (8-byte auth-v2 token). Nonzero auth
+returns are propagated directly (`0x0d` -> NSDP `0x0d00` wrong token, `0x0e`
+-> NSDP `0x0e00` lockout) without FDB access. Handler return `2` for invalid
+request length maps through `__tlv_get_one` / `get_dispatch` to NSDP result
+**`0x0200`** with blamed TLV `0x0015` (derived from disassembly/protocol
+convention, not live-tested). A missing get handler (in stock firmware,
+descriptor flags `0x02`, no handler) produces result `0x0300`.
 
 Response data is appended as `u16 id, u16 len, value` into a **0x5c0-byte NSDP
 response buffer**. The append helper enforces `current_len + value_len + 8 <=
@@ -110,12 +114,18 @@ That is `id=0x0015`, `f2=0x0040`, `flags=0x01` (read-only), `get_type=0`,
 
 ## How the patch works
 
-The handler at `0xc0164a00` implements paged FDB enumeration:
+The handler at `0xc0164a00` implements authenticated paged FDB enumeration:
 
-1. Require request length (`*(u16*)$a0`) exactly `2`; otherwise return `2`
-   without writing output. Read big-endian `u16 start` from `$a1`.
-2. If `start == 0xffff`, return the terminal empty page immediately.
-3. Enumerate with sweep flag `1` first:
+1. Require request length (`*(u16*)$a0`) exactly `10`; otherwise return `2`
+   without writing output.
+2. Build local `u16 auth_len = 8` at `sp+0x88`, call firmware auth handler
+   `0xc0045764` with `a0 = sp+0x88`, `a1 = request value + 2` (8-byte token).
+   If return nonzero (`0x0d` wrong token, `0x0e` lockout), return that value
+   directly without modifying output or calling `fdb_mac_getnext`.
+3. After successful auth, read big-endian `u16 start` from request bytes
+   `0..1`. If `start == 0xffff`, return the terminal empty page immediately
+   (auth still required first).
+4. Enumerate with sweep flag `1` first:
    - physical ports filter ids `0..16` (17 ids): filter `iftype=1, ifid=id`,
      `filter_mask=1`;
    - trunks filter ids `0..8` (9 ids): filter `iftype=2, ifid=id`,
@@ -123,12 +133,12 @@ The handler at `0xc0164a00` implements paged FDB enumeration:
    - for each interface zero the 0x40-byte state buffer, re-seed the 8-byte
      filter/out struct before every `fdb_mac_getnext` call, and loop until it
      returns nonzero.
-4. If the complete flag=1 sweep yields **zero** successful entries, repeat the
+5. If the complete flag=1 sweep yields **zero** successful entries, repeat the
    entire sweep with flag `0` (ports then trunks). Any successful flag=1 entry
    (even one skipped by `start`) commits to flag=1, so page selection is
    deterministic across pages. If both sweeps are empty, return
    `next_start=0xffff, count=0, length=4`.
-5. Logically concatenate entries in sweep order: ports `0..16`, then trunks
+6. Logically concatenate entries in sweep order: ports `0..16`, then trunks
    `0..8`, preserving `getnext` order within each interface. Skip `start`
    entries, collect up to **6** compact 10-byte records into output+4; on a
    7th matching entry return `next_start=start+6`, count 6, length 64. If the
@@ -162,10 +172,10 @@ hardware calls.
   at `0xdd...`.
 - `running_image` partition is `0x200000` bytes; free space after the stock
   inner image is `0x9b604` bytes minus the appended handler/gap. The patched
-  inner image is `0x164cd8` bytes (`0x164a00 + 0x2d8`).
+  inner image is `0x164cf8` bytes (`0x164a00 + 0x2f8`).
 - `image_a` and `image_b` are each `0xc0000` bytes. The maximum accepted outer
   payload (`image_length`) is `0xbff00`; the current patched outer image is
-  `0x5d955` bytes, leaving ample room. The loader's generic check allows up to
+  `0x5d969` bytes, leaving ample room. The loader's generic check allows up to
   `0x17ff00`, but stock web/TFTP upgrade rejects payloads above `0xbff00`.
 
 ## Extending the firmware
@@ -189,8 +199,8 @@ hardware calls.
 
 Edit `src/fdb_tlv_get.S` (or add a new `.S`), adjust `src/link.ld` placement
 if the entry moves, update descriptor `get_handler` accordingly, and rebuild.
-The handler uses an absolute `jal 0xc0038c44`, so the link address must match
-where the bytes are placed in the inner image. Preserve callee-saved registers,
+The handler uses absolute `jal 0xc0045764` (auth) and `jal 0xc0038c44` (FDB), so
+the link address must match where the bytes are placed in the inner image. Preserve callee-saved registers,
 stack alignment, and the ABI above; avoid `$gp`/`jalr` unless you know the
 firmware register state. Verify disassembly, branch targets, and emulation
 before flashing.
@@ -224,7 +234,7 @@ After patching code/descriptors:
    [firmware-format.md](firmware-format.md) (filename `elite.bin`, mtime
    `0x64522593`, XFL 0, OS 3).
 3. Copy the stock outer header, set the outer version at `0x10` to the custom
-   version (`2.6.0.50p1`), keep OEM `NETGEAR` and product `JGS516PE`, and
+   version (`2.6.0.50p2`), keep OEM `NETGEAR` and product `JGS516PE`, and
    recompute outer `0x74`, `0x78`, `0xde`, `0xee`, `0xfe`.
 4. Ensure `0x100 + outer image_length == file length`, outer length
    `<= 0xc0000`, and payload length `<= 0xbff00`.
@@ -258,21 +268,28 @@ byte/flag is wrong; make a full backup first and follow
 2. **Offline verifier** (`make verify`): verifies stock/patched inner/outer
    headers, all HMAC/checksum formulas, gzip round-trip (zlib `wbits=31/47`),
    exact descriptor bytes, handler placement/size, and disassembly invariants.
-   The reference verifier performs 925 checks and ends with `ALL ... CHECKS
+   The reference verifier performs 1123 checks and ends with `ALL ... CHECKS
    PASSED`.
-3. **Disassembly checks**: capstone disassembles all 728 handler bytes (182
-   MIPS32 BE instructions), checks exactly one `jal 0xc0038c44`, all 21 branch
-   targets stay inside the handler, no `$gp`/`jalr`/`syscall`/`break`, frame
-   size/register save/restore, output bounds `<= 0x3f`.
-4. **Unicorn emulation**: models `fdb_mac_getnext` with synthetic stubs and
-   checks invalid request lengths (return 2, no writes), empty tables and
+3. **Disassembly checks**: capstone disassembles all 760 handler bytes (190
+   MIPS32 BE instructions), checks exactly two calls in order (`jal
+   0xc0045764` auth at `0xc0164a54`, `jal 0xc0038c44` FDB at `0xc0164b30`),
+   all 22 branch targets stay inside the handler, no
+   `$gp`/`jalr`/`syscall`/`break`, frame size/register save/restore, output
+   bounds `<= 0x3f`, length==10 validation, and auth ABI (`auth_len=8` at
+   `sp+0x88`, token pointer `request+2`).
+4. **Unicorn emulation**: models firmware `0xc0045764` auth handler and
+   `fdb_mac_getnext` with synthetic stubs and checks valid token, wrong token
+   `0x0d` (NSDP `0x0d00`), lockout `0x0e` (NSDP `0x0e00`), token pointer/length
+   ABI, no FDB calls on auth failure, invalid request lengths (return 2, no
+   auth/writes), `start=0xffff` still requiring auth, empty tables and
    fallback sweep order (26 probes with flag=1 then 26 with flag=0), filter
    order ports `0..16` then trunks `0..8`, paging/cursor boundaries, flag=1
-   commit when `start` skips entries, terminal `start=0xffff`, register/stack
-   preservation, and no output-buffer overrun. Caveat: the emulation harness
-   relocates addresses at/above `0x80000000` under the same low 28 bits/top
-   nibble 0 because this Unicorn MIPS build cannot map high addresses; the
-   handler has no absolute data/`$gp` references, so behavior is equivalent.
+   commit when `start` skips entries, terminal `start=0xffff` with valid auth,
+   register/stack preservation, and no output-buffer overrun. Caveat: the
+   emulation harness relocates addresses at/above `0x80000000` under the same
+   low 28 bits/top nibble 0 because this Unicorn MIPS build cannot map high
+   addresses; the handler has no absolute data/`$gp` references, so behavior
+   is equivalent.
 5. **Live validation**: after a full backup, flash via the stock web UI, check
    boot/UART messages, send read-only NSDP TLV `0x0015` pages, compare with
    `port N fdb count` on UART, and integrate with dragoman's backend. Never

@@ -34,12 +34,12 @@ class HandlerEmulationTests(unittest.TestCase):
     def tearDownClass(cls):
         cls._td.cleanup()
 
-    def assert_abi(self, r, req_len, start):
+    def assert_abi(self, r, req_len, start, token=verify_patch.AUTH_TOKEN):
         self.assertEqual(r["pc"], r["sentinel"])
         self.assertEqual(r["sp"], r["init_sp"])
         self.assertEqual(r["sregs"], r["init_sregs"])
         self.assertEqual(r["ra"], r["sentinel"])
-        self.assertEqual(r["req"], struct.pack(">H", start))
+        self.assertEqual(r["req"], struct.pack(">H", start) + token)
         self.assertEqual(r["guard"], b"\xaa" * 0x40)
 
     def parse_page(self, outbuf, outlen):
@@ -63,9 +63,13 @@ class HandlerEmulationTests(unittest.TestCase):
         start = 0
         seen_starts = []
         while True:
-            r = self.emu.execute(2, start, {1: table, 0: {}})
-            self.assert_abi(r, 2, start)
+            r = self.emu.execute(10, start, {1: table, 0: {}})
+            self.assert_abi(r, 10, start)
             self.assertEqual(r["v0"], 0)
+            self.assertEqual(len(r["auth_calls"]), 1)
+            self.assertEqual(r["auth_calls"][0][0], 8)
+            self.assertTrue(r["auth_calls"][0][2])
+            self.assertEqual(r["auth_calls"][0][1], verify_patch.AUTH_TOKEN)
             nxt, count, recs = self.parse_page(r["outbuf"], r["out_len"])
             got.extend(recs)
             seen_starts.append(start)
@@ -88,8 +92,8 @@ class HandlerEmulationTests(unittest.TestCase):
             (2, 8): [(2, 8, 20, bytes.fromhex("aabbccddeeff"))],
         }
         tables = {1: {}, 0: flag0}
-        r = self.emu.execute(2, 0, tables)
-        self.assert_abi(r, 2, 0)
+        r = self.emu.execute(10, 0, tables)
+        self.assert_abi(r, 10, 0)
         self.assertEqual(r["v0"], 0)
         nxt, count, recs = self.parse_page(r["outbuf"], r["out_len"])
         self.assertEqual(nxt, 0xFFFF)
@@ -108,8 +112,8 @@ class HandlerEmulationTests(unittest.TestCase):
         self.assertTrue(all(c[4] == 0 for c in r["calls"][26:]))
 
         # Empty in both tables -> empty terminal page, 26+26 probes.
-        r = self.emu.execute(2, 0, {1: {}, 0: {}})
-        self.assert_abi(r, 2, 0)
+        r = self.emu.execute(10, 0, {1: {}, 0: {}})
+        self.assert_abi(r, 10, 0)
         self.assertEqual(r["v0"], 0)
         self.assertEqual(r["out_len"], 4)
         self.assertEqual(r["outbuf"], b"\xff\xff\x00\x00" + b"\x00" * 60)
@@ -124,8 +128,8 @@ class HandlerEmulationTests(unittest.TestCase):
         ]}
         flag0 = {(1, 1): [(1, 1, 77, bytes.fromhex("020000000077"))]}
         tables = {1: flag1, 0: flag0}
-        r = self.emu.execute(2, 5, tables)
-        self.assert_abi(r, 2, 5)
+        r = self.emu.execute(10, 5, tables)
+        self.assert_abi(r, 10, 5)
         self.assertEqual(r["v0"], 0)
         self.assertEqual(r["out_len"], 4)
         self.assertEqual(r["outbuf"][:4], b"\xff\xff\x00\x00")
@@ -133,20 +137,41 @@ class HandlerEmulationTests(unittest.TestCase):
         self.assertTrue(all(c[4] == 1 for c in r["calls"]))
         self.assertNotIn(0, [c[4] for c in r["calls"]])
 
-    def test_start_ffff_shortcut(self):
+    def test_start_ffff_shortcut_still_requires_auth(self):
         tables = {1: {(1, 0): [
             (1, 0, 1, bytes.fromhex("020000000001"))]}, 0: {}}
-        r = self.emu.execute(2, 0xFFFF, tables)
-        self.assert_abi(r, 2, 0xFFFF)
+        r = self.emu.execute(10, 0xFFFF, tables)
+        self.assert_abi(r, 10, 0xFFFF)
         self.assertEqual(r["v0"], 0)
         self.assertEqual(r["out_len"], 4)
         self.assertEqual(r["outbuf"], b"\xff\xff\x00\x00" + b"\x00" * 60)
         self.assertEqual(r["calls"], [])
+        self.assertEqual(len(r["auth_calls"]), 1)
+        self.assertEqual(r["auth_calls"][0][0], 8)
+        self.assertTrue(r["auth_calls"][0][2])
+        self.assertEqual(r["auth_calls"][0][1], verify_patch.AUTH_TOKEN)
+
+        # Wrong token / lockout must be returned before the start shortcut.
+        for mode, code, token in (
+            ("wrong", 0x0D, verify_patch.AUTH_WRONG_TOKEN),
+            ("lockout", 0x0E, verify_patch.AUTH_TOKEN),
+        ):
+            r = self.emu.execute(10, 0xFFFF, tables, token=token,
+                                 auth_mode=mode)
+            self.assert_abi(r, 10, 0xFFFF, token)
+            self.assertEqual(r["v0"], code)
+            self.assertEqual(r["out_len"], 10)
+            self.assertEqual(r["outbuf"], b"\x00" * 64)
+            self.assertEqual(r["calls"], [])
+            self.assertEqual(len(r["auth_calls"]), 1)
+            self.assertEqual(r["auth_calls"][0][0], 8)
+            self.assertEqual(r["auth_calls"][0][1], token)
+            self.assertTrue(r["auth_calls"][0][2])
 
     def test_invalid_request_lengths(self):
         tables = {1: {(1, 0): [
             (1, 0, 1, bytes.fromhex("020000000001"))]}, 0: {}}
-        for bad in (0, 1, 3, 4, 10):
+        for bad in (0, 1, 2, 3, 4, 8, 9, 11):
             with self.subTest(req_len=bad):
                 r = self.emu.execute(bad, 0, tables)
                 self.assert_abi(r, bad, 0)
@@ -154,6 +179,29 @@ class HandlerEmulationTests(unittest.TestCase):
                 self.assertEqual(r["out_len"], bad)
                 self.assertEqual(r["outbuf"], b"\x00" * 64)
                 self.assertEqual(r["calls"], [])
+                self.assertEqual(r["auth_calls"], [])
+
+    def test_auth_wrong_token_and_lockout(self):
+        tables = {1: {(1, 0): [
+            (1, 0, 1, bytes.fromhex("020000000001"))]}, 0: {}}
+        for mode, code, token in (
+            ("wrong", 0x0D, verify_patch.AUTH_WRONG_TOKEN),
+            ("lockout", 0x0E, verify_patch.AUTH_TOKEN),
+        ):
+            for start in (0, 0xFFFF):
+                with self.subTest(mode=mode, start=start):
+                    r = self.emu.execute(10, start, tables, token=token,
+                                         auth_mode=mode)
+                    self.assert_abi(r, 10, start, token)
+                    self.assertEqual(r["v0"], code)
+                    self.assertEqual(r["out_len"], 10)
+                    self.assertEqual(r["outbuf"], b"\x00" * 64)
+                    self.assertEqual(r["calls"], [])
+                    self.assertEqual(len(r["auth_calls"]), 1)
+                    alen, atok, ptr_ok, _ = r["auth_calls"][0]
+                    self.assertEqual(alen, 8)
+                    self.assertEqual(atok, token)
+                    self.assertTrue(ptr_ok)
 
     def test_page_boundaries_and_output_guard(self):
         for n in (1, 5, 6, 7, 12, 13):
@@ -166,8 +214,8 @@ class HandlerEmulationTests(unittest.TestCase):
             start = 0
             pages = []
             while True:
-                r = self.emu.execute(2, start, {1: table, 0: {}})
-                self.assert_abi(r, 2, start)
+                r = self.emu.execute(10, start, {1: table, 0: {}})
+                self.assert_abi(r, 10, start)
                 self.assertEqual(r["v0"], 0)
                 nxt, count, recs = self.parse_page(
                     r["outbuf"], r["out_len"])
@@ -190,7 +238,7 @@ class HandlerEmulationTests(unittest.TestCase):
         v = verify_patch.Verifier(verbose=False)
         verify_patch.emulate_handler(
             v, self.handler, self.handler_vaddr, self.fdb_getnext)
-        self.assertGreater(v.pass_count, 500)
+        self.assertGreater(v.pass_count, 950)
 
 
 if __name__ == "__main__":

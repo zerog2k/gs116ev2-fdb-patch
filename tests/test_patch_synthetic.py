@@ -34,9 +34,9 @@ class PatchSyntheticTests(unittest.TestCase):
 
     def test_handler_build_deterministic(self):
         w = self.world
-        self.assertIn("handler exact size = 0x2d8 (728 bytes)",
+        self.assertIn("handler exact size = 0x2f8 (760 bytes)",
                       w["handler_stdout"])
-        self.assertEqual(len(w["handler"]), 728)
+        self.assertEqual(len(w["handler"]), 760)
         self.assertEqual(len(w["handler"]) % 4, 0)
         self.assertEqual(
             fwimage.sha256_bytes(w["handler"]),
@@ -76,7 +76,7 @@ class PatchSyntheticTests(unittest.TestCase):
             w["patched_outer"], "patched outer",
             max_payload_len=fwimage.mconst(
                 self.manifest, "max_outer_image_length"))
-        self.assertEqual(outer_info["fields"]["version"], "2.6.0.50p1")
+        self.assertEqual(outer_info["fields"]["version"], "2.6.0.50p2")
         meta = fwimage.parse_gzip_header(w["patched_outer"][0x100:])
         self.assertEqual(meta["mtime"], 0x64522593)
         self.assertEqual(meta["filename"], b"elite.bin")
@@ -115,7 +115,7 @@ class PatchSyntheticTests(unittest.TestCase):
         self.assertEqual(
             (out_dir / "patched_elite.bin").read_bytes(), w["patched_inner"])
         self.assertEqual(
-            (out_dir / "patched_update-2.6.0.50p1.bin").read_bytes(),
+            (out_dir / "patched_update-2.6.0.50p2.bin").read_bytes(),
             w["patched_outer"])
         self.assertEqual(
             (out_dir / "patched_update.bin").read_bytes(), w["patched_outer"])
@@ -185,7 +185,7 @@ class PatchSyntheticTests(unittest.TestCase):
         # Tampered outer version with recomputed header and updated expected
         # outer hash: still rejected by version check.
         bad_outer = bytearray(w["patched_outer"])
-        bad_outer[0x10:0x30] = b"2.6.0.50p2".ljust(0x20, b"\x00")
+        bad_outer[0x10:0x30] = b"2.6.0.50p3".ljust(0x20, b"\x00")
         fwimage.update_image_header(
             bad_outer,
             max_payload_len=fwimage.mconst(
@@ -222,7 +222,7 @@ class PatchSyntheticTests(unittest.TestCase):
         (paths / "stock_inner.bin").write_bytes(w["stock_inner"])
         (paths / "patched_inner.bin").write_bytes(w["patched_inner"])
         bad_outer = bytearray(w["patched_outer"])
-        bad_outer[0x10:0x30] = b"2.6.0.50p2".ljust(0x20, b"\x00")
+        bad_outer[0x10:0x30] = b"2.6.0.50p3".ljust(0x20, b"\x00")
         fwimage.update_image_header(
             bad_outer,
             max_payload_len=fwimage.mconst(

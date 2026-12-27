@@ -8,15 +8,36 @@ The patch turns the stock dummy TLV `0x0015` (descriptor entry 20 at
 in pages. Entries are raw: all VLANs and both iftype 1 (physical port) and
 iftype 2 (trunk) are included, with no filtering or deduplication in firmware.
 
-## Request TLV `0x0015`
+## Request TLV `0x0015` (p2 authenticated)
 
-Value must be **exactly 2 bytes**:
+Value must be **exactly 10 bytes**:
 
 ```text
-u16 start        big-endian, 0-based logical FDB entry index
+u16 start              big-endian, 0-based logical FDB entry index
+u8  auth_v2_token[8]   NSDP auth-v2 token for the most recent TLV 0x0017 salt
 ```
 
-Any other request value length (0, 1, 3, 4, 10, ...) is invalid.
+Any other request value length (0..9, 11, ...) is invalid and returns handler
+error code `2` without touching output.
+
+The token is the existing NSDP auth-v2 token produced by dragoman's
+`auth_v2_token(password, switch_mac, salt)` after `read_salt()` (TLV `0x0017`).
+The firmware TLV `0x0017` getter (`0xc00454fc`) caches the expected 8-byte
+token at `0xdd01c043`; the existing firmware handler `0xc0045764` (TLV
+`0x001a`) validates it, including the failure counter and lockout timer. The
+FDB handler builds a local `u16 auth_len = 8` and calls
+`0xc0045764(a0=&auth_len, a1=request_value+2)` before using `start` (including
+`start == 0xffff`). A nonzero auth return is returned directly without calling
+`fdb_mac_getnext` or modifying the output buffer:
+- `0x0d` wrong token -> NSDP result **`0x0d00`** with blamed TLV `0x0015`
+- `0x0e` lockout -> NSDP result **`0x0e00`** with blamed TLV `0x0015`
+
+**Lockout caveat:** the firmware increments a failure counter on wrong tokens;
+three failures trigger a lockout timer. Never send an intentionally wrong token
+to a live switch; wrong-token and lockout behavior are verified offline by
+Unicorn emulation and fake-responder tests. Because `start == 0xffff` is
+checked only after successful auth, unauthenticated requests cannot use the
+shortcut either.
 
 ## Response TLV `0x0015`
 
@@ -43,9 +64,10 @@ records. `next_start` is `0xffff` when there are no more entries at/after
 `start + returned_count`; otherwise it is `start + returned_count` (the
 handler returns `start + 6` when a 7th matching entry exists). `start >= total`
 returns `next_start=0xffff, returned_count=0`, length 4. A request with
-`start == 0xffff` returns that empty terminal page immediately without
-enumerating (and `next_start` is also clamped to `0xffff` if `start + 6 >=
-0xffff`, unreachable for realistic table sizes).
+`start == 0xffff` returns that empty terminal page immediately **after
+successful auth validation** without enumerating (and `next_start` is also
+clamped to `0xffff` if `start + 6 >= 0xffff`, unreachable for realistic table
+sizes).
 
 Typical paging loop: start at `start=0`; after each response use `next_start`
 as the next request cursor; stop when `returned_count == 0`, `next_start ==
@@ -58,11 +80,17 @@ commits to flag=1.
 
 ## Errors and stock firmware behavior
 
-- **Invalid request length (patched firmware):** the handler returns error
-  code `2` without writing output or modifying `out_len`. `__tlv_get_one`
-  maps nonzero handler returns to the NSDP result code (`v & 0xff`), so this
-  produces NSDP result **`0x0200`** with blamed TLV `0x0015`. This code is
-  derived from disassembly/protocol convention and was not live-tested.
+- **Invalid request length (patched firmware):** the handler requires exactly
+  10 request bytes and returns error code `2` without writing output or
+  modifying `out_len`. `__tlv_get_one` maps nonzero handler returns to the NSDP
+  result code (`v & 0xff`), so this produces NSDP result **`0x0200`** with
+  blamed TLV `0x0015`. This code is derived from disassembly/protocol
+  convention and was not live-tested.
+- **Authentication failure (patched p2 firmware):** wrong auth-v2 token returns
+  handler code `0x0d` -> NSDP result **`0x0d00`**; active lockout returns
+  `0x0e` -> NSDP result **`0x0e00`**. Both are returned directly from the
+  auth handler without FDB enumeration or output-buffer changes. Do not probe
+  with wrong tokens on a live switch because three failures trigger lockout.
 - **Stock V2.6.0.50 (unpatched):** descriptor entry 20 is a write-only dummy
   (`flags=0x02`, no get/set handler). A read has no get handler; get dispatch
   returns `3`, observed/expected as NSDP result **`0x0300`** with blamed TLV
@@ -101,26 +129,35 @@ Filter id `0` is tried like any other id. If hardware ever treats id `0` as a
 wildcard, the sweep could return duplicates; the handler has no dedup. The
 backend uses a seen-key/duplicate check while paging.
 
-## Backend behavior (dragoman)
+## Backend behavior (dragoman, auth-v2)
 
 - `ModelProfile.fdb=True` only for **GS116Ev2**. GS108PEv2 and unknown models
   never send TLV `0x0015`; they keep the existing empty `mac_table`.
 - NSDP exists for all supported models, but only GS116Ev2 is queried for
   `0x0015`. Because most GS108 models never expect this TLV, the client must
   not probe it there.
-- `read_with_value(0x0015, cursor_be16)` sends the 2-byte cursor; paging starts
-  at `0` and follows `next_start` until terminal/`returned_count==0` with
-  cycle and iteration limits.
+- Require `client.auth == "auth-v2"`; if not, treat FDB as unavailable (log
+  once, keep empty `mac_table`) rather than sending an invalid auth scheme.
+- For each page: call `read_salt()` (TLV `0x0017`), compute
+  `auth_v2_token(client.password, client.switch_mac, salt)`, then call
+  `read_with_value(0x0015, struct.pack(">H", cursor) + token)`. Paging starts
+  at cursor `0` and follows `next_start` until terminal / `returned_count==0`
+  with cycle and iteration limits.
+- If authentication fails (`0x0d00` / `0x0e00`, surfaced by `_raise_result` as
+  `PermissionError` and setting `client.auth_blocked=True`), log once and keep
+  the last good table (or empty). While `client.auth_blocked` is true, skip
+  further TLV `0x0015` requests entirely so a wrong password cannot drive the
+  firmware's 3-failure lockout.
 - Decoded physical-port entries are returned as
   `{"mac": "aa:bb:cc:dd:ee:ff", "vlan": <vid>, "static": False, "age": 0}`
   and grouped by `ifid` onto port rows. VLAN values are raw (including 0).
-- On stock firmware's `0x0300` / "not supported" / "not applicable", the
-  backend leaves `mac_table` empty, logs once, and still reports the switch
+- On stock/unpatched firmware `0x0300` / "not supported" / "not applicable",
+  the backend leaves `mac_table` empty, logs once, and still reports the switch
   normally.
 - On malformed pages, invalid counts/lengths/cursors, or protocol errors, the
   backend retains the last good `mac_table`, logs once per error condition,
   and resumes when reads succeed.
-- Access control is the same as existing NSDP reads: non-discovery NSDP
-  operations are gated by the switch's **Plus Utility** setting; no new auth
-  mechanism is added. NSDP itself is unauthenticated/plaintext UDP (see
+- Access control combines the switch's existing **Plus Utility** NSDP gate
+  with the p2 **NSDP auth-v2 token** requirement for TLV `0x0015`; NSDP itself
+  remains plaintext UDP on the LAN (see
   [security-and-licensing.md](security-and-licensing.md)).

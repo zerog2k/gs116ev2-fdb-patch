@@ -76,7 +76,7 @@ requests==2.34.2
 | `python3` + venv | Build, extraction, patch-rebuild, verification, and test scripts |
 | `make`, `unzip`, `curl`, `ca-certificates` | Top-level workflows, extracting the official zip, and downloading it over verified TLS |
 | `capstone==6.0.0a11` | Disassemble the handler and verify instruction count/addresses/branch targets/ABI |
-| `unicorn==2.1.4` | Emulate the handler with synthetic `fdb_mac_getnext` stubs to test paging, filters, fallback, error returns, and register/stack preservation |
+| `unicorn==2.1.4` | Emulate the handler with synthetic auth (`0xc0045764`) and `fdb_mac_getnext` stubs to test auth-v2 ABI/errors, paging, filters, fallback, and register/stack preservation |
 | `keystone-engine==0.9.2` | Assemble small MIPS snippets for synthetic/emulation tests |
 | `pwntools==4.15.1` | MIPS ELF/binary helpers in tests and verification tooling |
 | `pyserial==3.5` | Optional live UART console/CLI helpers (see [live-testing.md](live-testing.md)) |
@@ -107,26 +107,27 @@ variables: `PYTHON` (default `python3`), `FIRMWARE` (local official ZIP),
 | `make help` | List available targets and variables | Usage text |
 | `make fetch` | Download the official V2.6.0.50 ZIP into `build/cache/`, verify pinned hashes against `firmware/manifest.json`, extract the stock outer image to `build/JGS516PE_GS116Ev2_V2.6.0.50.bin`; pass `FIRMWARE=/path/to.zip` to avoid network | Verified stock outer image in `build/` |
 | `make extract` | Validate the stock outer image and extract/verify the inner image | Writes `build/elite.bin` (1,460,732 bytes, pinned hash verified) |
-| `make build` | Assemble the handler, patch descriptor entry 20, append the handler, rebuild inner and outer headers/gzip into `build/` | Prints handler/inner/outer sizes and hashes; writes `build/handler/fdb_tlv_get.bin`, `build/patched_elite.bin`, `build/patched_update-2.6.0.50p1.bin`, and a generic copy `build/patched_update.bin` |
-| `make verify` | Run offline verification of headers, HMACs, checksums, gzip round-trip, descriptor bytes, handler disassembly, and Unicorn behavior | Individual `PASS` checks followed by an `ALL ... CHECKS PASSED` summary (the reference verifier runs 925 checks) |
+| `make build` | Assemble the handler, patch descriptor entry 20, append the handler, rebuild inner and outer headers/gzip into `build/` | Prints handler/inner/outer sizes and hashes; writes `build/handler/fdb_tlv_get.bin`, `build/patched_elite.bin`, `build/patched_update-2.6.0.50p2.bin`, and a generic copy `build/patched_update.bin` |
+| `make verify` | Run offline verification of headers, HMACs, checksums, gzip round-trip, descriptor bytes, handler disassembly, and Unicorn behavior | Individual `PASS` checks followed by an `ALL ... CHECKS PASSED` summary (the reference verifier runs 1123 checks) |
 | `make test` | Run synthetic unit tests only (no stock firmware/network required): `python3 -m unittest discover -s tests -v` | Tests pass; suitable for CI |
 | `make integration` | Run `fetch extract build verify` against the real stock V2.6.0.50 image; accepts `FIRMWARE=/path/to/official.zip` for offline input | End-to-end build/verification result |
 | `make guard` | Run `scripts/check_no_firmware.py` to fail if firmware/binary artifacts are tracked/staged | Passes with no prohibited files |
 | `make clean` | Remove generated `build/`, `cache/`, `dist/`, `out/` directories (never tracked) | Working tree clean of generated binaries |
 
-Reference outputs with the current 728-byte (`0x2d8`) handler and stock
-V2.6.0.50 input (hashes pinned in `firmware/manifest.json`):
+Reference outputs with the current 760-byte (`0x2f8`) auth-v2 handler and
+stock V2.6.0.50 input (hashes pinned in `firmware/manifest.json`):
 
 | Output | Size | SHA-256 |
 |---|---:|---|
-| `build/handler/fdb_tlv_get.bin` | 728 bytes | `bc76a87ce10580b8423f59d6d4ab89ff7981f51ac794c83aba4c5519915f9a88` |
-| `build/patched_elite.bin` | 1,461,464 bytes (`0x164cd8`) | `123f557ec19e175081b185ef42fad9e3daaa3eb86e7ae4ee0ceadd73a87e04c8` |
-| `build/patched_update-2.6.0.50p1.bin` (and `build/patched_update.bin`) | 383,317 bytes (`0x5d955`) | `a96feac7ed4ac7c0899c5e6f0b5ec8d74313bab3745a01aa75f87fdfbb858097` |
+| `build/handler/fdb_tlv_get.bin` | 760 bytes | `517b106c066eb99a8fea455e38c32c1eeb903393fb6b754c7c7bb31040aa4638` |
+| `build/patched_elite.bin` | 1,461,496 bytes (`0x164cf8`) | `0503ba2d8b9133b346061153c7044f53c878fa014ee282b97c9d4f68ff5a8134` |
+| `build/patched_update-2.6.0.50p2.bin` (and `build/patched_update.bin`) | 383,337 bytes (`0x5d969`) | `be80aedaeff5964c0726b2947c8d28de6343ef8b461476771c52115eae975137` |
 
-The outer image version is `2.6.0.50p1` (the reference source tests used the
+The outer image version is `2.6.0.50p2` (the reference source tests used the
 unversioned `2.6.0.50` outer hash; this repository changes the outer header
 version to the final custom version), and fits the `0xc0000` image partition
-(`image_length <= 0xbff00`).
+(`image_length <= 0xbff00`). The p2 handler requires a 10-byte request (u16
+start + 8-byte auth-v2 token) and calls firmware auth handler `0xc0045764`.
 
 The outer build is deterministic: gzip uses raw deflate level 9, fixed header
 `1f 8b 08 08`, mtime `0x64522593`, XFL `0x00`, OS `0x03`, and filename

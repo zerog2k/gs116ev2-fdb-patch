@@ -1,10 +1,13 @@
 # GS116Ev2 firmware FDB patch
 
-This repository builds a patched, stock-web-upgrade-compatible **V2.6.0.50p1**
+This repository builds a patched, stock-web-upgrade-compatible **V2.6.0.50p2**
 firmware for the Netgear **GS116Ev2** switch. It adds a read-only NSDP TLV
 `0x0015` that pages out the switch's raw MAC/FDB table (interface type,
 interface id, VLAN id, MAC address) to network management tools such as
-dragoman.
+dragoman. In p2 the FDB TLV requires an 8-byte NSDP **auth-v2 token** (derived
+from the most recent TLV `0x0017` salt, switch MAC, and NSDP password); stock
+firmware still answers TLV `0x0015` as unsupported, and clients should fall
+back to an empty `mac_table`.
 
 The patch repurposes unused NSDP descriptor entry 20 (`0x0015`), adds a small
 MIPS32 big-endian get handler at the end of the inner image, and rebuilds all
@@ -36,9 +39,10 @@ before touching a live switch.
 
 - Target model: Netgear GS116Ev2 (product ID in image: `JGS516PE`, OEM `NETGEAR`)
 - Stock base: V2.6.0.50 (outer image metadata; inner image is stock QCA `0.0.0.0`)
-- Final custom version: **2.6.0.50p1** (10 characters; next revision `2.6.0.50p2`)
+- Final custom version: **2.6.0.50p2** (10 characters; auth-required revision; p1 history retained in docs)
 - Architecture: MIPS32 big-endian, o32 ABI, base `0xc0000000`, entry `0xc0000100`
-- New interface: read-only NSDP TLV `0x0015`, compact 10-byte records, 6 per page
+- New interface: read-only NSDP TLV `0x0015`, 10-byte request
+  (`u16 BE start` + 8-byte auth-v2 token), compact 10-byte records, 6 per page
 - Patch location: NSDP descriptor entry 20 (`0xc00a4b60`), handler at `0xc0164a00`
 - Stock fallback: TLV `0x0015` returns NSDP result `0x0300`; clients leave
   `mac_table` empty and keep reporting normally
@@ -74,7 +78,7 @@ make test
 ```
 
 The uploadable outer image is
-`build/patched_update-2.6.0.50p1.bin`. Before flashing, confirm that offline
+`build/patched_update-2.6.0.50p2.bin`. Before flashing, confirm that offline
 verification passes and that the image hash matches the value printed by the
 build/verification output.
 
@@ -94,7 +98,8 @@ build/verification output.
    [docs/protocol.md](docs/protocol.md).
 
 See [docs/versioning.md](docs/versioning.md) for why the custom version is
-`2.6.0.50p1` and how the outer header version is displayed.
+`2.6.0.50p2` (auth-required revision) and how the outer header version is
+displayed.
 
 ## Documentation
 
@@ -105,12 +110,14 @@ See [docs/versioning.md](docs/versioning.md) for why the custom version is
   swap, headers, checksums/HMACs, gzip, loader/control-block selection, config
   containers, and upgrade validation.
 - [docs/patching-guide.md](docs/patching-guide.md) — code/data map, addresses,
-  handler ABI and patch mechanics, how to add TLVs/CLI/HTTP hooks, free-space
-  limits, and testing.
-- [docs/protocol.md](docs/protocol.md) — TLV `0x0015` wire format, paging,
-  errors, stock firmware behavior, filter-id mapping, and backend behavior.
+  handler ABI/auth flow and patch mechanics, how to add TLVs/CLI/HTTP hooks,
+  free-space limits, and testing.
+- [docs/protocol.md](docs/protocol.md) — authenticated TLV `0x0015` request,
+  auth-v2 token/errors, paging, stock firmware behavior, filter-id mapping,
+  and backend behavior.
 - [docs/versioning.md](docs/versioning.md) — where version strings are read,
-  tested `2.6.0.50-patch1` vs `2.6.0.50p1`, and the `2.6.0.50p1` decision.
+  tested `2.6.0.50-patch1`/`2.6.0.50p1` history, and the `2.6.0.50p2`
+  auth-required decision.
 - [docs/live-testing.md](docs/live-testing.md) — UART access, read-only CLI
   commands, FDB tracing, web upload details, NSDP/dragoman verification, and
   FDB interpretation notes.

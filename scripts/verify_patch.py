@@ -23,6 +23,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MANIFEST = REPO_ROOT / "firmware" / "manifest.json"
 ALIASES = ("GS116Ev2", "JGS524Ev2", "JGS516PE", "JGS524PE")
+# Synthetic 8-byte auth-v2 token used only by offline emulation/tests.
+AUTH_TOKEN = bytes.fromhex("0123456789abcdef")
+AUTH_WRONG_TOKEN = bytes.fromhex("0011223344556677")
+DEFAULT_AUTH_V2_HANDLER = 0xC0045764
 
 
 class VerificationError(AssertionError):
@@ -65,7 +69,8 @@ KEY_HEX = KEY.hex()
 def normalize_expected(raw: dict) -> dict:
     out = dict(raw)
     for k in ("gzip_mtime", "descriptor_offset", "tlv_id", "handler_offset",
-              "handler_vaddr", "fdb_getnext_vaddr", "max_outer_image_length",
+              "handler_vaddr", "fdb_getnext_vaddr",
+              "auth_v2_handler_vaddr", "max_outer_image_length",
               "max_outer_partition_size"):
         if k in out and isinstance(out[k], str):
             out[k] = int(out[k], 0)
@@ -95,6 +100,8 @@ def expected_from_manifest(manifest: dict) -> dict:
         "handler_offset": manifest["handler_offset"],
         "handler_vaddr": manifest["handler_vaddr"],
         "fdb_getnext_vaddr": manifest["fdb_getnext_vaddr"],
+        "auth_v2_handler_vaddr": manifest.get(
+            "auth_v2_handler_vaddr", f"0x{DEFAULT_AUTH_V2_HANDLER:08x}"),
         "gzip_mtime": manifest["gzip_mtime"],
         "gzip_filename": manifest["gzip_filename"],
         "gzip_xfl": manifest["gzip_xfl"],
@@ -178,6 +185,7 @@ def check_handler_disassembly(v: Verifier, handler: bytes, e: dict,
 
     handler_vaddr = e["handler_vaddr"]
     fdb_getnext = e["fdb_getnext_vaddr"]
+    auth_v2_handler = e["auth_v2_handler_vaddr"]
     md = capstone.Cs(
         capstone.CS_ARCH_MIPS,
         capstone.CS_MODE_MIPS32 | capstone.CS_MODE_BIG_ENDIAN)
@@ -204,21 +212,22 @@ def check_handler_disassembly(v: Verifier, handler: bytes, e: dict,
                   "blez", "bltz", "bgezal", "bltzal"):
             target = ins.operands[-1].imm
             if mn == "jal":
-                if target != fdb_getnext:
+                if target not in (fdb_getnext, auth_v2_handler):
                     raise VerificationError(
-                        f"jal at {ins.address:#x} targets "
-                        f"{target:#x}, expected fdb_mac_getnext "
-                        f"0x{fdb_getnext:08x}")
-                jals.append(ins.address)
+                        f"jal at {ins.address:#x} targets unexpected "
+                        f"{target:#x}")
+                jals.append((ins.address, target))
             else:
                 if not (start <= target < end):
                     raise VerificationError(
                         f"{mn} at {ins.address:#x} -> {target:#x} "
                         f"outside handler")
                 branches.append((ins.address, mn, target))
-    v.ok(len(jals) == 1,
-         f"exactly one call (jal 0x{fdb_getnext:08x}), found at "
-         f"{jals[0]:#x}")
+    v.ok(len(jals) == 2 and
+         [target for _, target in jals] == [auth_v2_handler, fdb_getnext],
+         f"exactly two calls in order: auth handler 0x{auth_v2_handler:08x} "
+         f"at {jals[0][0]:#x}, fdb_mac_getnext 0x{fdb_getnext:08x} at "
+         f"{jals[1][0]:#x}")
     v.ok(len(branches) > 0,
          f"all {len(branches)} branch/jump targets stay inside handler")
     v.ok(all("$gp" not in i.op_str for i in insns) and
@@ -258,8 +267,14 @@ def check_handler_disassembly(v: Verifier, handler: bytes, e: dict,
          "saved-register stack offsets are 4-byte aligned inside the frame")
     mn_op = [(i.mnemonic, i.op_str) for i in insns]
     v.ok(("lhu", "$t0, 0($s0)") in mn_op and
-         ("addiu", "$t1, $zero, 2") in mn_op,
-         "disassembly contains length==2 request validation")
+         ("addiu", "$t1, $zero, 0xa") in mn_op,
+         "disassembly contains length==10 request validation")
+    v.ok(("addiu", "$t0, $zero, 8") in mn_op and
+         ("sh", "$t0, 0x88($sp)") in mn_op and
+         ("addiu", "$a0, $sp, 0x88") in mn_op and
+         ("addiu", "$a1, $s1, 2") in mn_op,
+         "disassembly contains auth-v2 ABI: auth_len=8 at sp+0x88, "
+         "token pointer request+2")
     v.ok(("ori", "$t0, $zero, 0xffff") in mn_op and
          ("addiu", "$t0, $zero, 6") in mn_op and
          ("addiu", "$t0, $zero, 0x40") in mn_op and
@@ -275,15 +290,25 @@ def check_handler_disassembly(v: Verifier, handler: bytes, e: dict,
          ("lw", "$a3, 0x84($sp)") in mn_op,
          "disassembly contains interface-filter loops (ports 0..16, trunks "
          "0..8, masks 1/2) and flag fallback")
-    idx = next(i for i, ins in enumerate(insns) if ins.address == jals[0])
+    auth_jal_addr, auth_target = jals[0]
+    idx_auth = next(i for i, ins in enumerate(insns)
+                    if ins.address == auth_jal_addr)
+    auth_block = insns[max(0, idx_auth - 6):idx_auth]
+    auth_ops = [(i.mnemonic, i.op_str) for i in auth_block]
+    v.ok(("addiu", "$t0, $zero, 8") in auth_ops and
+         ("sh", "$t0, 0x88($sp)") in auth_ops and
+         ("addiu", "$a0, $sp, 0x88") in auth_ops and
+         ("addiu", "$a1, $s1, 2") in auth_ops,
+         "auth call setup passes a0=&auth_len(8) and a1=request token")
+    idx = next(i for i, ins in enumerate(insns) if ins.address == jals[1][0])
     call_block = insns[max(0, idx - 5):idx]
     call_ops = [(i.mnemonic, i.op_str) for i in call_block]
     v.ok(("move", "$a1, $t1") in call_ops and
          ("lw", "$a3, 0x84($sp)") in call_ops and
          ("move", "$a0, $s6") in call_ops and
          ("move", "$a2, $s7") in call_ops,
-         "call setup passes state, filter_mask (1/2), filter/raw, flag from "
-         "sweep state")
+         "fdb call setup passes state, filter_mask (1/2), filter/raw, flag "
+         "from sweep state")
     for ins in insns:
         if "($sp)" in ins.op_str:
             off = int(ins.op_str.replace(" ", "").split(",")[1].split("(")[0], 0)
@@ -306,20 +331,23 @@ def check_handler_disassembly(v: Verifier, handler: bytes, e: dict,
 
 
 class HandlerEmulator:
-    """Emulate the handler under Unicorn with a synthetic fdb_mac_getnext stub.
+    """Emulate the handler under Unicorn with synthetic fdb/auth stubs.
 
     Unicorn's MIPS model cannot map addresses >= 0x80000000, so handler and
-    stub are relocated under the same low 28-bit offsets with top nibble 0.
+    stubs are relocated under the same low 28-bit offsets with top nibble 0.
     MIPS PC-relative branches and j/jal (top nibble from PC+4) remain
     semantically identical, and this proves no absolute data/gp assumptions.
     """
 
-    def __init__(self, handler: bytes, handler_vaddr: int, fdb_getnext: int):
+    def __init__(self, handler: bytes, handler_vaddr: int, fdb_getnext: int,
+                 auth_v2_handler: int = DEFAULT_AUTH_V2_HANDLER):
         self.handler = handler
         self.handler_vaddr = handler_vaddr
         self.fdb_getnext = fdb_getnext
+        self.auth_v2_handler = auth_v2_handler
         self.base = handler_vaddr & 0x0FFFFFFF
         self.stub = fdb_getnext & 0x0FFFFFFF
+        self.auth_stub = auth_v2_handler & 0x0FFFFFFF
         self.stack = 0x10000000
         self.data = 0x11000000
         self.sentinel = 0x20000000
@@ -388,7 +416,8 @@ class HandlerEmulator:
             out += struct.pack(">BBH", iftype, ifid, vid) + mac
         return out, 4 + 10 * count
 
-    def execute(self, req_len: int, start_value: int, tables: dict) -> dict:
+    def execute(self, req_len: int, start_value: int, tables: dict,
+                token: bytes = AUTH_TOKEN, auth_mode: str = "valid") -> dict:
         from unicorn import (Uc, UC_ARCH_MIPS, UC_MODE_MIPS32,
                              UC_MODE_BIG_ENDIAN, UC_HOOK_CODE)
         from unicorn.mips_const import (
@@ -399,17 +428,44 @@ class HandlerEmulator:
             UC_MIPS_REG_S4, UC_MIPS_REG_S5, UC_MIPS_REG_S6,
             UC_MIPS_REG_S7)
 
+        if len(token) != 8:
+            raise ValueError("synthetic auth token must be exactly 8 bytes")
         uc = Uc(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN)
         uc.mem_map(self.base & ~0xFFF, 0x2000)
         uc.mem_map(self.stub & ~0xFFF, 0x2000)
+        uc.mem_map(self.auth_stub & ~0xFFF, 0x2000)
         uc.mem_map(self.stack, 0x10000)
         uc.mem_map(self.data, 0x1000)
         uc.mem_map(self.sentinel, 0x1000)
         uc.mem_write(self.base, self.handler)
         calls = []
+        auth_calls = []
+        outlen_addr = self.data + 0x100
+        req_addr = self.data + 0x200
+        out_addr = self.data + 0x300
+        req = struct.pack(">H", start_value) + token
 
         def hook(uc_, addr, size, ud):
-            if addr == self.stub:
+            if addr == self.auth_stub:
+                a0 = uc_.reg_read(UC_MIPS_REG_A0)
+                a1 = uc_.reg_read(UC_MIPS_REG_A1)
+                auth_len = struct.unpack(">H", uc_.mem_read(a0, 2))[0]
+                token_bytes = bytes(uc_.mem_read(a1, 8))
+                ptr_ok = (a1 == req_addr + 2)
+                auth_calls.append((auth_len, token_bytes, ptr_ok, a1))
+                if auth_len != 8 or not ptr_ok:
+                    ret = 0x0D
+                elif auth_mode == "valid":
+                    ret = 0
+                elif auth_mode == "wrong":
+                    ret = 0x0D
+                elif auth_mode == "lockout":
+                    ret = 0x0E
+                else:
+                    raise ValueError(f"unknown auth_mode {auth_mode!r}")
+                uc_.reg_write(UC_MIPS_REG_V0, ret)
+                uc_.reg_write(UC_MIPS_REG_PC, uc_.reg_read(UC_MIPS_REG_RA))
+            elif addr == self.stub:
                 a0 = uc_.reg_read(UC_MIPS_REG_A0)
                 a1 = uc_.reg_read(UC_MIPS_REG_A1)
                 a2 = uc_.reg_read(UC_MIPS_REG_A2)
@@ -433,9 +489,6 @@ class HandlerEmulator:
                 uc_.reg_write(UC_MIPS_REG_PC, uc_.reg_read(UC_MIPS_REG_RA))
 
         uc.hook_add(UC_HOOK_CODE, hook)
-        outlen_addr = self.data + 0x100
-        req_addr = self.data + 0x200
-        out_addr = self.data + 0x300
         sregs = [UC_MIPS_REG_S0, UC_MIPS_REG_S1, UC_MIPS_REG_S2,
                  UC_MIPS_REG_S3, UC_MIPS_REG_S4, UC_MIPS_REG_S5,
                  UC_MIPS_REG_S6, UC_MIPS_REG_S7]
@@ -445,7 +498,6 @@ class HandlerEmulator:
         init_sp = self.stack + 0x8000
         uc.reg_write(UC_MIPS_REG_SP, init_sp)
         uc.reg_write(UC_MIPS_REG_RA, self.sentinel)
-        req = struct.pack(">H", start_value)
         uc.mem_write(outlen_addr, struct.pack(">H", req_len))
         uc.mem_write(req_addr, req)
         uc.mem_write(out_addr, b"\x00" * 0x40 + b"\xaa" * 0x40)
@@ -461,6 +513,7 @@ class HandlerEmulator:
             "outbuf": bytes(uc.mem_read(out_addr, 0x40)),
             "guard": bytes(uc.mem_read(out_addr + 0x40, 0x40)),
             "calls": calls,
+            "auth_calls": auth_calls,
             "pc": uc.reg_read(UC_MIPS_REG_PC),
             "sp": uc.reg_read(UC_MIPS_REG_SP),
             "init_sp": init_sp,
@@ -468,31 +521,37 @@ class HandlerEmulator:
             "init_sregs": init_sregs,
             "ra": uc.reg_read(UC_MIPS_REG_RA),
             "sentinel": self.sentinel,
-            "req": bytes(uc.mem_read(req_addr, 2)),
+            "req": bytes(uc.mem_read(req_addr, len(req))),
             "expected_req": req,
         }
 
 
 def emulate_handler(v: Verifier, handler: bytes, handler_vaddr: int = 0xC0164A00,
-                    fdb_getnext: int = 0xC0038C44) -> None:
-    emu = HandlerEmulator(handler, handler_vaddr, fdb_getnext)
+                    fdb_getnext: int = 0xC0038C44,
+                    auth_v2_handler: int = DEFAULT_AUTH_V2_HANDLER) -> None:
+    emu = HandlerEmulator(handler, handler_vaddr, fdb_getnext, auth_v2_handler)
 
-    def run_case(req_len, start_value, tables):
-        r = emu.execute(req_len, start_value, tables)
+    def run_case(req_len, start_value, tables, token=AUTH_TOKEN,
+                 auth_mode="valid"):
+        r = emu.execute(req_len, start_value, tables, token=token,
+                        auth_mode=auth_mode)
         v.ok(r["pc"] == r["sentinel"],
-             f"emulation returns to $ra for len={req_len} start={start_value}")
+             f"emulation returns to $ra for len={req_len} "
+             f"start={start_value} auth={auth_mode}")
         v.ok(r["sp"] == r["init_sp"], "emulation restores stack pointer")
         v.ok(r["sregs"] == r["init_sregs"], "emulation preserves $s0-$s7")
         v.ok(r["ra"] == r["sentinel"], "emulation preserves $ra")
         v.ok(r["req"] == r["expected_req"], "request value memory unchanged")
         v.ok(r["guard"] == b"\xaa" * 0x40,
              "no writes beyond 0x40-byte output buffer")
-        return r["v0"], r["out_len"], r["outbuf"], r["calls"]
+        return r
 
-    def check_case(label, tables, start, req_len=2):
+    def check_case(label, tables, start, req_len=10, token=AUTH_TOKEN):
         flat = emu.active_entries(tables, start)
         exp, explen = emu.pack_page(flat, start)
-        v0, outlen, outbuf, calls = run_case(req_len, start, tables)
+        r = run_case(req_len, start, tables, token=token)
+        v0, outlen, outbuf, calls = (
+            r["v0"], r["out_len"], r["outbuf"], r["calls"])
         v.ok(v0 == 0, f"{label}: success return 0")
         v.ok(outlen == explen,
              f"{label}: out_len {outlen} == expected {explen}")
@@ -500,6 +559,11 @@ def emulate_handler(v: Verifier, handler: bytes, handler_vaddr: int = 0xC0164A00
              f"{label}: page bytes match expected order")
         v.ok(outbuf[outlen:] == b"\x00" * (64 - outlen),
              f"{label}: bytes after out_len remain zero")
+        v.ok(len(r["auth_calls"]) == 1,
+             f"{label}: auth handler called exactly once")
+        alen, atok, aptr_ok, _ = r["auth_calls"][0]
+        v.ok(alen == 8 and aptr_ok and atok == token,
+             f"{label}: auth ABI passes a0=&len(8), a1=request+2 token")
         trace = emu.expected_trace(tables, start)
         v.ok(calls == trace,
              f"{label}: getnext call trace matches ports 0..16/trunks 0..8 "
@@ -514,19 +578,49 @@ def emulate_handler(v: Verifier, handler: bytes, handler_vaddr: int = 0xC0164A00
         return outlen, outbuf, calls
 
     # Invalid request lengths: return error code 2 (NSDP result 0x0200) and
-    # leave out_len/out buffer untouched; fdb_mac_getnext is not called.
-    for bad in (0, 1, 3, 4, 10):
-        v0, outlen, outbuf, calls = run_case(bad, 0, {})
-        v.ok(v0 == 2 and outlen == bad and outbuf == b"\x00" * 0x40
-             and calls == [],
-             f"invalid request length {bad}: return 2, no writes, "
-             "no enumeration")
+    # leave out_len/out buffer untouched; neither auth nor getnext is called.
+    for bad in (0, 1, 2, 3, 4, 8, 9, 11):
+        r = run_case(bad, 0, {})
+        v.ok(r["v0"] == 2 and r["out_len"] == bad and
+             r["outbuf"] == b"\x00" * 0x40 and r["calls"] == [] and
+             r["auth_calls"] == [],
+             f"invalid request length {bad}: return 2, no writes, no auth or "
+             "enumeration")
 
-    # Both flag=1 and flag=0 sweeps empty: 26 probes + 26 fallback probes.
-    v0, outlen, outbuf, calls = run_case(2, 0, {1: {}, 0: {}})
-    v.ok(v0 == 0 and outlen == 4 and outbuf[:4] == b"\xff\xff\x00\x00" and
-         calls == emu.expected_trace({1: {}, 0: {}}, 0) and
-         sum(1 for c in calls if c[4] == 1) == 26 and
+    # Auth failures: wrong token -> 0x0d, lockout -> 0x0e.  Must not touch
+    # output/out_len or call fdb_mac_getnext, including for start=0xffff.
+    auth_tables = {
+        1: {(1, 0): [(1, 0, 1, bytes.fromhex("020000000001"))]},
+        0: {},
+    }
+    for mode, code, token, label in (
+        ("wrong", 0x0D, AUTH_WRONG_TOKEN, "wrong token"),
+        ("lockout", 0x0E, AUTH_TOKEN, "lockout"),
+    ):
+        for start in (0, 0xFFFF):
+            r = run_case(10, start, auth_tables, token=token,
+                         auth_mode=mode)
+            v.ok(r["v0"] == code,
+                 f"auth {label} start={start:#x}: returns {code:#x}")
+            v.ok(r["out_len"] == 10 and r["outbuf"] == b"\x00" * 0x40,
+                 f"auth {label} start={start:#x}: output/out_len unchanged")
+            v.ok(r["calls"] == [],
+                 f"auth {label} start={start:#x}: no fdb_mac_getnext calls")
+            v.ok(len(r["auth_calls"]) == 1,
+                 f"auth {label} start={start:#x}: auth handler called once")
+            alen, atok, aptr_ok, _ = r["auth_calls"][0]
+            v.ok(alen == 8 and aptr_ok and atok == token,
+                 f"auth {label} start={start:#x}: auth ABI len=8 and token "
+                 "bytes at request+2")
+
+    # Valid alternate token must be forwarded byte-exactly.
+    check_case("valid alternate token", auth_tables, 0,
+               token=bytes.fromhex("fedcba9876543210"))
+
+    # Both flag=1 and flag=0 sweeps empty: 26 probes + 26 fallback probes,
+    # after one successful auth call.
+    _, _, calls = check_case("empty tables", {1: {}, 0: {}}, 0)
+    v.ok(sum(1 for c in calls if c[4] == 1) == 26 and
          sum(1 for c in calls if c[4] == 0) == 26,
          "empty tables: flag=1 sweep then flag=0 fallback, 26 probes each")
 
@@ -627,7 +721,7 @@ def emulate_handler(v: Verifier, handler: bytes, handler_vaddr: int = 0xC0164A00
         "start=0xffff shortcut",
         {1: flag1_spread, 0: fallback_noise}, 0xFFFF)
     v.ok(calls == [],
-         "start=0xffff: shortcut with zero getnext calls")
+         "start=0xffff with valid auth: terminal shortcut, zero getnext calls")
 
     # Exact multiples around page boundaries within one interface.
     for n in (1, 5, 6, 12, 13):
@@ -644,8 +738,7 @@ def emulate_handler(v: Verifier, handler: bytes, handler_vaddr: int = 0xC0164A00
             if nxt == 0xFFFF:
                 break
             start = nxt
-    v.emit("    Unicorn protocol emulation: all v3 id/fallback cases passed")
-
+    v.emit("    Unicorn protocol emulation: all auth/id/fallback cases passed")
 
 def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
                patched_outer: bytes, handler: bytes, expected: dict,
@@ -797,7 +890,8 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
          "handler bytes match those embedded in patched inner")
     check_handler_disassembly(v, handler, e, disasm_output)
     if run_emulation:
-        emulate_handler(v, handler, e["handler_vaddr"], e["fdb_getnext_vaddr"])
+        emulate_handler(v, handler, e["handler_vaddr"], e["fdb_getnext_vaddr"],
+                        e["auth_v2_handler_vaddr"])
 
     v.emit(f"\nALL {v.pass_count} CHECKS PASSED")
     v.emit(f"patched inner: {len(patched_inner)} bytes {sha256(patched_inner)}")

@@ -33,13 +33,21 @@ the firmware contains components with their own licenses.
 
 ## NSDP exposure
 
-NSDP is a LAN management protocol transported over **unauthenticated,
-plaintext UDP**. The switch's **Plus Utility** setting gates non-discovery
-NSDP operations, but that is an application-level access gate, not
-encryption or strong authentication. The patched TLV `0x0015` exposes the
-switch's learned MAC/VLAN/port table to anyone who can send accepted NSDP
-requests; do not expose management NSDP to untrusted networks/VLANs or the
-internet, and restrict administrative access to the switch.
+NSDP is a LAN management protocol transported over **plaintext UDP**. The
+switch's **Plus Utility** setting gates non-discovery NSDP operations, and the
+p2 patched FDB TLV `0x0015` additionally **requires NSDP auth-v2**: the
+10-byte request carries an 8-byte token derived from the NSDP password, switch
+MAC, and the most recent TLV `0x0017` salt, validated by the firmware TLV
+`0x001a` handler (`0xc0045764`). Neither Plus Utility nor NSDP auth-v2 is
+transport encryption; do not expose management NSDP to untrusted networks/VLANs
+or the internet, and restrict administrative access to the switch.
+
+**Auth lockout caveat:** the firmware increments a failure counter on wrong
+auth-v2 tokens and three failures trigger a lockout timer (`0x0e00` lockout
+result). Clients must use only the correct configured password/token, must not
+retry with a wrong token, and should skip further FDB queries while
+`client.auth_blocked` is set. Never commit passwords, salts, tokens, or session
+cookies; tests use synthetic placeholder tokens only.
 
 ## Physical UART and debug surface
 

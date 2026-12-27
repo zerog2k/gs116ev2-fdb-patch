@@ -1,12 +1,25 @@
 /*
- * NSDP TLV 0x0015 FDB get handler for GS116Ev2 V2.6.0.50 (v3).
+ * NSDP TLV 0x0015 FDB get handler for GS116Ev2 V2.6.0.50p2 (auth-v2).
  *
  * Entry ABI (called by __tlv_get_one at 0xc0042ecc):
  *   $a0 = pointer to u16 out_len (initialised to request value length)
- *   $a1 = pointer to request TLV value (must be 2 bytes: u16 BE start cursor)
+ *   $a1 = pointer to request TLV value (must be exactly 10 bytes:
+ *         u16 BE start cursor at request[0:2] +
+ *         8-byte NSDP auth-v2 token at request[2:10])
  *   $a2 = pointer to 0x40-byte zeroed output buffer
  * Return:
- *   $v0 = 0 on success (out_len and output buffer filled), 2 on invalid length.
+ *   $v0 = 0 on success (out_len and output buffer filled), 2 on invalid length,
+ *         or the nonzero return code from the TLV 0x001a auth handler
+ *         (0x0d wrong token, 0x0e lockout) directly on auth failure.
+ *
+ * Authentication:
+ *   Requires request length == 10.  Before using start (including start ==
+ *   0xffff), builds a local u16 auth_len = 8 and calls the existing firmware
+ *   TLV 0x001a auth handler at 0xc0045764 with:
+ *     $a0 = &auth_len (u16, 8)
+ *     $a1 = request value + 2 (8-byte token)
+ *   Nonzero return (expected 0x0d / 0x0e) is returned directly without
+ *   calling fdb_mac_getnext or modifying the output buffer.
  *
  * Output format:
  *   u16 BE next_start, u16 BE returned_count,
@@ -51,20 +64,34 @@ fdb_tlv_get:
     move    $s1, $a1            /* request value pointer */
     move    $s2, $a2            /* output buffer pointer */
 
-    /* Require exactly 2 request bytes; out_len was initialised to request len. */
+    /* Require exactly 10 request bytes: u16 BE start + 8-byte auth-v2 token. */
     lhu     $t0, 0($s0)
-    addiu   $t1, $zero, 2
+    addiu   $t1, $zero, 10
     bne     $t0, $t1, invalid
     nop
 
-    /* start = big-endian u16 at request value */
+    /* Validate NSDP auth-v2 token via existing TLV 0x001a handler at
+     * 0xc0045764: a0=&u16 auth_len=8, a1=request token (request value + 2).
+     * Nonzero return (0x0d wrong token / 0x0e lockout) is returned directly;
+     * v0 is preserved through the epilogue. */
+    addiu   $t0, $zero, 8
+    sh      $t0, 0x88($sp)
+    addiu   $a0, $sp, 0x88
+    addiu   $a1, $s1, 2
+    jal     0xc0045764
+    nop
+    bne     $v0, $zero, epilogue
+    nop
+
+    /* start = big-endian u16 at request value (parsed after successful auth) */
     lbu     $t0, 0($s1)
     lbu     $t1, 1($s1)
     sll     $t0, $t0, 8
     or      $s1, $t0, $t1
 
     /* Local state at sp+0x00 (0x40 bytes), raw/filter at sp+0x40 (0x18 bytes).
-     * Other locals: sp+0x80 = found_any, sp+0x84 = sweep_flag (1 or 0). */
+     * Other locals: sp+0x80 = found_any, sp+0x84 = sweep_flag (1 or 0),
+     * sp+0x88 = u16 auth_len (8). */
     move    $s6, $sp
     addiu   $s7, $sp, 0x40
 

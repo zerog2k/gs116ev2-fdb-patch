@@ -38,8 +38,8 @@ def load_manifest(path: str | Path | None = None) -> dict[str, Any]:
         "patched_update_sha256", "handler_sha256", "handler_size",
         "gzip_mtime", "gzip_filename", "gzip_xfl", "gzip_os",
         "descriptor_entry", "descriptor_offset", "tlv_id", "handler_offset",
-        "handler_vaddr", "fdb_getnext_vaddr", "max_outer_image_length",
-        "max_outer_partition_size",
+        "handler_vaddr", "fdb_getnext_vaddr", "auth_v2_handler_vaddr",
+        "max_outer_image_length", "max_outer_partition_size",
     )
     missing = [k for k in required if k not in manifest]
     if missing:

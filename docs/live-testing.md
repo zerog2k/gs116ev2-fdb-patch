@@ -87,7 +87,7 @@ Back up the flash and verify the outer image offline before uploading:
 3. Submit a multipart form upload to
    `/config/maintenance_firmware_upgrade.htm` with **only the file part named
    `UpdateSys`** containing the generated outer image
-   (e.g. `patched_update-2.6.0.50p1.bin`). The page's JavaScript disables the
+   (e.g. `patched_update-2.6.0.50p2.bin`). The page's JavaScript disables the
    `UpdateSys_display` text/hidden helper field and the `confirmOK` field
    before submitting, and the stock handler expects only the file part; do not
    send those extra text fields.
@@ -106,7 +106,7 @@ Cookie: <session-cookie>
 Content-Type: multipart/form-data; boundary=<boundary>
 
 --<boundary>
-Content-Disposition: form-data; name="UpdateSys"; filename="patched_update-2.6.0.50p1.bin"
+Content-Disposition: form-data; name="UpdateSys"; filename="patched_update-2.6.0.50p2.bin"
 Content-Type: application/octet-stream
 
 <outer image bytes>
@@ -121,27 +121,41 @@ outer header fields, HMACs, checksum, product compatibility, and total length
 per [firmware-format.md](firmware-format.md); a rejected image never reaches
 reboot.
 
-## Verifying via NSDP and dragoman
+## Verifying via NSDP and dragoman (p2 auth-v2)
 
-With the switch running the patched image and Plus Utility-gated NSDP reads
-allowed, read TLV `0x0015` with the dragoman NSDP client. Example from the
-dragoman repository, using its virtualenv and the placeholder credentials:
+With the switch running the p2 patched image and Plus Utility-gated NSDP reads
+allowed, read TLV `0x0015` with the dragoman NSDP client. **The request value
+must be 10 bytes:** `u16 BE start` + the 8-byte auth-v2 token for the most
+recent TLV `0x0017` salt. Use only the configured correct password; never send
+an intentionally wrong token to a live switch (three wrong tokens trigger the
+firmware auth lockout timer).
+
+Example from the dragoman repository, using its virtualenv and placeholder
+credentials (no real password or MACs in the repo):
 
 ```sh
 cd /path/to/dragoman
 python - <<'PY'
-from netgear_nsdp import NsdpClient, decode_fdb_page
+import struct
+from netgear_nsdp import NsdpClient, decode_fdb_page, auth_v2_token
 c = NsdpClient("<switch-ip>", 63322, 63321, password="<password>",
                timeout=1.0, read_retries=2)
-vals = [v for t, v in c.read_with_value(0x0015, (0).to_bytes(2, "big"))
-        if t == 0x0015]
+if c.auth != "auth-v2":
+    raise SystemExit("NSDP auth-v2 is required for TLV 0x0015")
+salt = c.read_salt()                 # TLV 0x0017
+token = auth_v2_token(c.password, c.switch_mac, salt)
+request = struct.pack(">H", 0) + token   # 10 bytes: start + auth-v2 token
+vals = [v for t, v in c.read_with_value(0x0015, request) if t == 0x0015]
 page_len, records = decode_fdb_page(vals[0])
 print("page bytes:", page_len, "records:", len(records))
 print(records[:3])   # synthetic/observed rows only; do not commit real MAC lists
 PY
 ```
 
-Use `read_fdb_pages()` for full paging and verify:
+For each subsequent page, call `read_salt()` again, recompute the token, and
+send `u16 BE next_start + token`; the firmware handler calls the existing auth
+handler on every request (including `start=0xffff`). Use `read_fdb_pages()`
+for full paging and verify:
 
 - every page has valid length `4 + 10*count`, `count <= 6`;
 - paging follows `next_start` until `0xffff`/empty, with a cycle/limit guard;
@@ -173,8 +187,10 @@ PY
 
 On stock firmware (or if NSDP reads are disabled), no TLV `0x0015` rows arrive
 and `mac_table` stays empty; `0x0300`/"not supported" is logged once and the
-inform still succeeds. The backend only queries `0x0015` on GS116Ev2; GS108
-models are never probed.
+inform still succeeds. On p2, auth failures appear as NSDP `0x0d00` (wrong
+token) or `0x0e00` (lockout): wrong-token behavior is verified offline with
+Unicorn/fake responders, not by sending bad tokens to a live switch. The
+backend only queries `0x0015` on GS116Ev2; GS108 models are never probed.
 
 ## FDB semantics on a live network
 

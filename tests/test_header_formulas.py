@@ -27,8 +27,8 @@ class HeaderFormulaTests(unittest.TestCase):
         self.assertEqual(m["model"], "GS116Ev2")
         self.assertEqual(m["product"], "JGS516PE")
         self.assertEqual(m["stock_version"], "2.6.0.50")
-        self.assertEqual(m["patched_version"], "2.6.0.50p1")
-        self.assertEqual(m["patch_serial"], 1)
+        self.assertEqual(m["patched_version"], "2.6.0.50p2")
+        self.assertEqual(m["patch_serial"], 2)
         self.assertEqual(
             m["official_url"],
             "https://www.downloads.netgear.com/files/GDC/GS116EV2/"
@@ -47,7 +47,16 @@ class HeaderFormulaTests(unittest.TestCase):
         self.assertEqual(m["inner_elite_size"], 1460732)
         self.assertEqual(
             m["patched_update_sha256"],
-            "a96feac7ed4ac7c0899c5e6f0b5ec8d74313bab3745a01aa75f87fdfbb858097")
+            "be80aedaeff5964c0726b2947c8d28de6343ef8b461476771c52115eae975137")
+        self.assertEqual(
+            m["patched_elite_sha256"],
+            "0503ba2d8b9133b346061153c7044f53c878fa014ee282b97c9d4f68ff5a8134")
+        self.assertEqual(
+            m["handler_sha256"],
+            "517b106c066eb99a8fea455e38c32c1eeb903393fb6b754c7c7bb31040aa4638")
+        self.assertEqual(m["handler_size"], 760)
+        self.assertEqual(
+            fwimage.mconst(m, "auth_v2_handler_vaddr"), 0xc0045764)
         self.assertEqual(fwimage.mconst(m, "gzip_mtime"), 0x64522593)
         self.assertEqual(fwimage.mconst(m, "handler_offset"), 0x164a00)
         self.assertEqual(fwimage.mconst(m, "descriptor_offset"), 0xa4b60)
