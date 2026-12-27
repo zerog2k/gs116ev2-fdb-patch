@@ -4,6 +4,10 @@ Related: [protocol](protocol.md) · [patching guide](patching-guide.md) ·
 [versioning](versioning.md) · [recovery](recovery.md) ·
 [security and licensing](security-and-licensing.md)
 
+The patch was live-tested only on **GS116Ev2**. **JGS516PE** is expected to be
+firmware-identical (the official image is `JGS516PE_GS116Ev2`) but has **not**
+been tested on JGS516PE hardware.
+
 Live work is optional and carries bricking risk. Use only the patch image you
 built and verified locally, back up the full 4 MiB flash first
 ([recovery.md](recovery.md)), and never commit console logs, credentials,

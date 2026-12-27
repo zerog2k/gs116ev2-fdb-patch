@@ -2,6 +2,16 @@
   "schema_version": 1,
   "model": "GS116Ev2",
   "product": "JGS516PE",
+  "compatible_models": [
+    "GS116Ev2",
+    "JGS516PE"
+  ],
+  "tested_models": [
+    "GS116Ev2"
+  ],
+  "untested_models": [
+    "JGS516PE"
+  ],
   "stock_version": "2.6.0.50",
   "patched_version": "2.6.0.50p2",
   "patch_serial": 2,

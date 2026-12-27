@@ -1,11 +1,13 @@
-# Patching guide: extending GS116Ev2 V2.6.0.50
+# Patching guide: extending GS116Ev2/JGS516PE V2.6.0.50
 
 Related: [firmware format](firmware-format.md) · [build](build.md) ·
 [protocol](protocol.md) · [live testing](live-testing.md) ·
 [recovery](recovery.md)
 
 This guide documents how the TLV `0x0015` FDB patch works and how to extend
-the same image for other read-only purposes. All unmodified image offsets are
+the same image for other read-only purposes. The shared Netgear image is named
+`JGS516PE_GS116Ev2`; the patch was tested on the **GS116Ev2** and is expected to
+be firmware-identical on **JGS516PE**, but is **untested on JGS516PE hardware**. All unmodified image offsets are
 file offsets in the logical inner image; virtual address = `0xc0000000 +
 offset`. The handler source in this repository is `src/fdb_tlv_get.S` with
 linker script `src/link.ld`; the stock binary is never committed.

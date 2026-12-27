@@ -4,7 +4,13 @@ This repository builds a patched, stock-web-upgrade-compatible **V2.6.0.50p2**
 firmware for the Netgear **GS116Ev2** switch. It adds a read-only NSDP TLV
 `0x0015` that pages out the switch's raw MAC/FDB table (interface type,
 interface id, VLAN id, MAC address) to network management tools such as
-dragoman. In p2 the FDB TLV requires an 8-byte NSDP **auth-v2 token** (derived
+dragoman.
+
+**Supported models:** Netgear **GS116Ev2** (live-tested) and **JGS516PE**. Netgear
+distributes one `JGS516PE_GS116Ev2` firmware image, so JGS516PE is expected to be
+firmware-identical to GS116Ev2 and uses the same `JGS516PE` outer product ID; however,
+**this patch has not been tested on JGS516PE hardware**. Validate it on a JGS516PE before
+relying on it there. In p2 the FDB TLV requires an 8-byte NSDP **auth-v2 token** (derived
 from the most recent TLV `0x0017` salt, switch MAC, and NSDP password); stock
 firmware still answers TLV `0x0015` as unsupported, and clients should fall
 back to an empty `mac_table`.
@@ -37,7 +43,7 @@ before touching a live switch.
 
 ## Quick facts
 
-- Target model: Netgear GS116Ev2 (product ID in image: `JGS516PE`, OEM `NETGEAR`)
+- Target models: Netgear GS116Ev2 (tested live) and JGS516PE (firmware-identical expected; **untested**) (product ID in image: `JGS516PE`, OEM `NETGEAR`)
 - Stock base: V2.6.0.50 (outer image metadata; inner image is stock QCA `0.0.0.0`)
 - Final custom version: **2.6.0.50p2** (10 characters; auth-required revision; p1 history retained in docs)
 - Architecture: MIPS32 big-endian, o32 ABI, base `0xc0000000`, entry `0xc0000100`

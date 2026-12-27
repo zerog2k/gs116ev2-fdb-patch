@@ -8,6 +8,10 @@ The patch turns the stock dummy TLV `0x0015` (descriptor entry 20 at
 in pages. Entries are raw: all VLANs and both iftype 1 (physical port) and
 iftype 2 (trunk) are included, with no filtering or deduplication in firmware.
 
+The patch targets the shared Netgear **JGS516PE_GS116Ev2** firmware image. It was tested
+on **GS116Ev2**; **JGS516PE** is expected to be firmware-identical but **untested** on that
+hardware.
+
 ## Request TLV `0x0015` (p2 authenticated)
 
 Value must be **exactly 10 bytes**:

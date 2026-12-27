@@ -15,5 +15,7 @@ local copy of the official ZIP with `make integration FIRMWARE=/path/to.zip`),
 verify the pinned hashes, and build locally under the ignored `build/`
 directory. The patched version is `2.6.0.50p2` (patch serial 2, auth-required FDB TLV).
 
+Netgear ships one firmware image for the GS116Ev2 and the 16-port PoE sibling JGS516PE. JGS516PE is expected to be firmware-identical, but the patch has **not** been tested on JGS516PE hardware.
+
 See `docs/build.md`, `docs/versioning.md`, and `docs/recovery.md` for build,
 versioning, and flashing/recovery guidance.

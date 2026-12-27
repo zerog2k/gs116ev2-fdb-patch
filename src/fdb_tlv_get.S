@@ -1,5 +1,5 @@
 /*
- * NSDP TLV 0x0015 FDB get handler for GS116Ev2 V2.6.0.50p2 (auth-v2).
+ * NSDP TLV 0x0015 FDB get handler for GS116Ev2/JGS516PE V2.6.0.50p2 (auth-v2). JGS516PE is expected to be firmware-identical but untested.
  *
  * Entry ABI (called by __tlv_get_one at 0xc0042ecc):
  *   $a0 = pointer to u16 out_len (initialised to request value length)

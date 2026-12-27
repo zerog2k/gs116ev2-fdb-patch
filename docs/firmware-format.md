@@ -267,7 +267,9 @@ stock web UI it must satisfy:
 7. **Product-id compatibility** (TFTP at `0xc004f95c`): compares board product
    id from `boot_cfg` tag `0x07d2` (`GS116Ev2`) with outer header product id
    through a model-alias table (`GS116Ev2`, `JGS524Ev2`, `JGS516PE`,
-   `JGS524PE`). Keep stock product `JGS516PE` and OEM `NETGEAR`.
+   `JGS524PE`). Keep stock product `JGS516PE` and OEM `NETGEAR`. Netgear
+   distributes this one image for GS116Ev2 and JGS516PE; JGS516PE is expected
+   to be firmware-identical to GS116Ev2 but is **untested on hardware**.
 
 Key/validation helper addresses: key expansion `0xc003f6e8` (seed `0x83`,
 multiplier `0x343fd`, increment `0x269ec3`), HMAC-MD5 `0xc003f45c`, MD5

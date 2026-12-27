@@ -4,7 +4,9 @@ Related: [firmware format](firmware-format.md) · [patching guide](patching-guid
 [protocol](protocol.md) · [live testing](live-testing.md)
 
 The patched firmware uses the custom version **`2.6.0.50p2`** (patch serial
-2). This document records how version strings are read on the GS116Ev2, the
+2) for the shared Netgear **JGS516PE_GS116Ev2** image. It has been tested on
+GS116Ev2; JGS516PE is expected to be firmware-identical but is **untested on
+JGS516PE hardware**. This document records how version strings are read on the GS116Ev2, the
 live tests that established the 10-character `p1` format, and why p2 is the
 auth-required revision.
 
