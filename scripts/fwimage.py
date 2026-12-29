@@ -23,6 +23,18 @@ IMAGE_HEADER_LENGTH = 0x100
 MAGIC = b"music_elite"
 STOCK_DESC20 = bytes.fromhex("00150040020000000000000000000000")
 STOCK_DESC21 = bytes.fromhex("00160040020000000000000000000000")
+STOCK_DESC23 = bytes.fromhex("001a00080200000000000000c0045764")
+STOCK_PARSER_HEADER = bytes.fromhex("0234102b")       # sltu v0,s1,s4
+STOCK_PARSER_VALUE_JUMP = bytes.fromhex("08010dd7")   # j 0xc004375c
+STOCK_PARSER_VALUE_DELAY = bytes.fromhex("0234102b")  # sltu v0,s1,s4
+NOP = b"\x00\x00\x00\x00"
+
+
+def encode_mips_j(target: int) -> bytes:
+    """Encode a MIPS32 unconditional J instruction to an absolute address."""
+    if target & 3:
+        raise FirmwareError(f"unaligned jump target 0x{target:x}")
+    return struct.pack(">I", 0x08000000 | ((target >> 2) & 0x03FFFFFF))
 
 
 class FirmwareError(RuntimeError):
@@ -40,6 +52,15 @@ def load_manifest(path: str | Path | None = None) -> dict[str, Any]:
         "gzip_mtime", "gzip_filename", "gzip_xfl", "gzip_os",
         "descriptor_entry", "descriptor_offset", "tlv_id", "handler_offset",
         "handler_vaddr", "fdb_getnext_vaddr", "auth_v2_handler_vaddr",
+        "auth_v2_descriptor_entry", "auth_v2_descriptor_offset",
+        "auth_v2_guard_offset", "auth_v2_guard_vaddr",
+        "auth_v2_guard_sha256", "auth_v2_guard_size",
+        "nsdp_parser_guard_offset", "nsdp_parser_guard_vaddr",
+        "nsdp_parser_guard_sha256", "nsdp_parser_guard_size",
+        "nsdp_header_guard_vaddr", "nsdp_value_guard_vaddr",
+        "nsdp_parse_header_patch_offset",
+        "nsdp_parse_value_patch_offset",
+        "nsdp_parse_value_delay_patch_offset",
         "port_name_tlv_id", "port_name_descriptor_entry",
         "port_name_descriptor_offset", "port_name_handler_sha256",
         "port_name_handler_size", "port_name_handler_offset",
@@ -311,11 +332,19 @@ def new_descriptor(
 def allowed_inner_diff_offsets(manifest: dict[str, Any]) -> set[int]:
     desc_off = mconst(manifest, "descriptor_offset")
     port_name_desc_off = mconst(manifest, "port_name_descriptor_offset")
+    auth_desc_off = mconst(manifest, "auth_v2_descriptor_offset")
+    header_patch_off = mconst(manifest, "nsdp_parse_header_patch_offset")
+    value_patch_off = mconst(manifest, "nsdp_parse_value_patch_offset")
+    delay_patch_off = mconst(manifest, "nsdp_parse_value_delay_patch_offset")
     return (
         set(range(0x74, 0x79))       # image_length + image_checksum
         | set(range(0xDE, 0x100))    # both HMACs + header checksum + pad
         | set(range(desc_off, desc_off + 16))
         | set(range(port_name_desc_off, port_name_desc_off + 16))
+        | set(range(auth_desc_off, auth_desc_off + 16))
+        | set(range(header_patch_off, header_patch_off + 4))
+        | set(range(value_patch_off, value_patch_off + 4))
+        | set(range(delay_patch_off, delay_patch_off + 4))
     )
 
 
@@ -336,14 +365,26 @@ def patch_inner_image(
     manifest: dict[str, Any],
     port_name_handler: bytes | None = None,
     port_name_set_handler: bytes | None = None,
+    auth_v2_guard: bytes | None = None,
+    nsdp_parser_guard: bytes | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Return (patched_inner, info), checking the exact inner diff boundary."""
     desc_off = mconst(manifest, "descriptor_offset")
     port_name_desc_off = mconst(manifest, "port_name_descriptor_offset")
+    auth_desc_off = mconst(manifest, "auth_v2_descriptor_offset")
     handler_off = mconst(manifest, "handler_offset")
     port_name_handler_off = mconst(manifest, "port_name_handler_offset")
     port_name_set_handler_off = mconst(
         manifest, "port_name_set_handler_offset")
+    auth_guard_off = mconst(manifest, "auth_v2_guard_offset")
+    parser_guard_off = mconst(manifest, "nsdp_parser_guard_offset")
+    header_patch_off = mconst(manifest, "nsdp_parse_header_patch_offset")
+    value_patch_off = mconst(manifest, "nsdp_parse_value_patch_offset")
+    delay_patch_off = mconst(manifest, "nsdp_parse_value_delay_patch_offset")
+    header_guard_vaddr = mconst(manifest, "nsdp_header_guard_vaddr")
+    value_guard_vaddr = mconst(manifest, "nsdp_value_guard_vaddr")
+    parser_guard_vaddr = mconst(manifest, "nsdp_parser_guard_vaddr")
+    auth_guard_vaddr = mconst(manifest, "auth_v2_guard_vaddr")
     stock_inner_size = int(manifest["inner_elite_size"])
     if len(stock_inner) != stock_inner_size:
         raise FirmwareError(
@@ -352,12 +393,23 @@ def patch_inner_image(
         raise FirmwareError("port name handler is required")
     if port_name_set_handler is None:
         raise FirmwareError("port name set handler is required")
+    if auth_v2_guard is None:
+        raise FirmwareError("auth-v2 guard handler is required")
+    if nsdp_parser_guard is None:
+        raise FirmwareError("NSDP parser guard handler is required")
+    if header_guard_vaddr != parser_guard_vaddr:
+        raise FirmwareError(
+            "nsdp_header_guard_vaddr must equal nsdp_parser_guard_vaddr")
     _check_handler("handler", handler, manifest, "handler_size", "handler_sha256")
     _check_handler("port name handler", port_name_handler, manifest,
                     "port_name_handler_size", "port_name_handler_sha256")
     _check_handler("port name set handler", port_name_set_handler, manifest,
                     "port_name_set_handler_size",
                     "port_name_set_handler_sha256")
+    _check_handler("auth-v2 guard", auth_v2_guard, manifest,
+                    "auth_v2_guard_size", "auth_v2_guard_sha256")
+    _check_handler("NSDP parser guard", nsdp_parser_guard, manifest,
+                    "nsdp_parser_guard_size", "nsdp_parser_guard_sha256")
 
     inner = bytearray(stock_inner)
     if bytes(inner[desc_off:desc_off + 16]) != STOCK_DESC20:
@@ -369,6 +421,31 @@ def patch_inner_image(
             f"unexpected stock port-name descriptor entry at "
             f"0x{port_name_desc_off:x}: "
             f"{bytes(inner[port_name_desc_off:port_name_desc_off + 16]).hex()}")
+    if bytes(inner[auth_desc_off:auth_desc_off + 16]) != STOCK_DESC23:
+        raise FirmwareError(
+            f"unexpected stock auth-v2 descriptor entry at "
+            f"0x{auth_desc_off:x}: "
+            f"{bytes(inner[auth_desc_off:auth_desc_off + 16]).hex()}")
+
+    # Verify exact stock parser sites, then patch them.
+    parser_patches = [
+        ("header guard", header_patch_off, STOCK_PARSER_HEADER,
+         encode_mips_j(header_guard_vaddr)),
+        ("value guard", value_patch_off, STOCK_PARSER_VALUE_JUMP,
+         encode_mips_j(value_guard_vaddr)),
+        ("value guard delay slot", delay_patch_off, STOCK_PARSER_VALUE_DELAY,
+         NOP),
+    ]
+    for label, off, stock_bytes, patched_bytes in parser_patches:
+        actual = bytes(inner[off:off + 4])
+        if actual != stock_bytes:
+            raise FirmwareError(
+                f"unexpected stock parser {label} bytes at 0x{off:x}: "
+                f"{actual.hex()} != {stock_bytes.hex()}")
+        inner[off:off + 4] = patched_bytes
+        if bytes(inner[off:off + 4]) != patched_bytes:
+            raise FirmwareError(f"failed to patch parser {label} at 0x{off:x}")
+
     new_desc = new_descriptor(
         mconst(manifest, "tlv_id"),
         mconst(manifest, "handler_vaddr"),
@@ -380,8 +457,11 @@ def patch_inner_image(
         get_type=0x01,
         set_handler=mconst(manifest, "port_name_set_handler_vaddr"),
     )
+    auth_desc = STOCK_DESC23[:12] + struct.pack(">I", auth_guard_vaddr)
+    auth_desc = bytes(auth_desc)
     inner[desc_off:desc_off + 16] = new_desc
     inner[port_name_desc_off:port_name_desc_off + 16] = port_name_desc
+    inner[auth_desc_off:auth_desc_off + 16] = auth_desc
     if len(inner) > handler_off:
         raise FirmwareError(
             f"stock inner extends past handler offset 0x{handler_off:x}")
@@ -399,6 +479,18 @@ def patch_inner_image(
             f"0x{port_name_set_handler_off:x}")
     inner.extend(b"\x00" * (port_name_set_handler_off - len(inner)))
     inner.extend(port_name_set_handler)
+    if len(inner) > auth_guard_off:
+        raise FirmwareError(
+            f"port-name set handler extends past auth guard offset "
+            f"0x{auth_guard_off:x}")
+    inner.extend(b"\x00" * (auth_guard_off - len(inner)))
+    inner.extend(auth_v2_guard)
+    if len(inner) > parser_guard_off:
+        raise FirmwareError(
+            f"auth guard extends past parser guard offset "
+            f"0x{parser_guard_off:x}")
+    inner.extend(b"\x00" * (parser_guard_off - len(inner)))
+    inner.extend(nsdp_parser_guard)
     metrics = update_image_header(inner)
     inner_bytes = bytes(inner)
 
@@ -432,15 +524,45 @@ def patch_inner_image(
                    port_name_set_handler_off + len(port_name_set_handler)] != (
             port_name_set_handler):
         raise FirmwareError("port name set handler bytes not placed correctly")
+    auth_gap_start = port_name_set_handler_off + len(port_name_set_handler)
+    if inner_bytes[auth_gap_start:auth_guard_off] != b"\x00" * (
+            auth_guard_off - auth_gap_start):
+        raise FirmwareError(
+            "gap between port name set handler and auth guard is not zero")
+    if inner_bytes[auth_guard_off:
+                   auth_guard_off + len(auth_v2_guard)] != auth_v2_guard:
+        raise FirmwareError("auth-v2 guard bytes not placed correctly")
+    parser_gap_start = auth_guard_off + len(auth_v2_guard)
+    if inner_bytes[parser_gap_start:parser_guard_off] != b"\x00" * (
+            parser_guard_off - parser_gap_start):
+        raise FirmwareError(
+            "gap between auth guard and parser guard is not zero")
+    if inner_bytes[parser_guard_off:
+                   parser_guard_off + len(nsdp_parser_guard)] != (
+            nsdp_parser_guard):
+        raise FirmwareError("NSDP parser guard bytes not placed correctly")
+    if len(inner_bytes) != parser_guard_off + len(nsdp_parser_guard):
+        raise FirmwareError("unexpected trailing bytes after parser guard")
+    for label, off, _, patched_bytes in parser_patches:
+        if inner_bytes[off:off + 4] != patched_bytes:
+            raise FirmwareError(
+                f"parser {label} patch bytes not present at 0x{off:x}")
     verify_image_header(inner_bytes, "patched inner")
     return inner_bytes, {
         "handler_size": len(handler),
         "port_name_handler_size": len(port_name_handler),
         "port_name_set_handler_size": len(port_name_set_handler),
+        "auth_v2_guard_size": len(auth_v2_guard),
+        "nsdp_parser_guard_size": len(nsdp_parser_guard),
         "patched_inner_size": len(inner_bytes),
         "metrics": metrics,
         "new_descriptor": new_desc,
         "port_name_descriptor": port_name_desc,
+        "auth_v2_descriptor": auth_desc,
+        "parser_patches": {
+            label: {"offset": off, "bytes": patched_bytes.hex()}
+            for label, off, _, patched_bytes in parser_patches
+        },
     }
 
 

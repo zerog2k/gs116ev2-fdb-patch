@@ -523,5 +523,210 @@ class PortNameSetHandlerEmulationTests(unittest.TestCase):
         self.assertGreater(v.pass_count, 150)
 
 
+class AuthGuardEmulationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory(prefix="gs116-auth-guard-emu-")
+        cls.tmp = Path(cls._td.name)
+        cls.manifest = sf.fwimage.load_manifest()
+        cls.guard, cls.build_stdout = sf.build_test_auth_guard_handler(
+            cls.tmp / "nsdp_auth_guard.bin")
+        cls.guard_vaddr = sf.fwimage.mconst(
+            cls.manifest, "auth_v2_guard_vaddr")
+        cls.stock_handler = sf.fwimage.mconst(
+            cls.manifest, "auth_v2_handler_vaddr")
+        cls.emu = verify_patch.AuthGuardEmulator(
+            cls.guard, cls.guard_vaddr, cls.stock_handler)
+        cls.expected = verify_patch.expected_from_manifest(cls.manifest)
+        cls.stock_path = sf.REPO_ROOT / "build" / "elite.bin"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+
+    def test_bad_lengths_return_5_without_reading_token(self):
+        for bad_len in (0, 7, 9, 0xFFFF):
+            with self.subTest(req_len=bad_len):
+                r = self.emu.execute(bad_len, token_ptr=0xDEAD0000,
+                                     counter=2)
+                self.assertEqual(r["v0"], 5)
+                self.assertEqual(r["stock_calls"], [])
+                self.assertEqual(r["pc"], r["sentinel"])
+                self.assertEqual(r["a0"], r["init_a0"])
+                self.assertEqual(r["a1"], 0xDEAD0000)
+                self.assertEqual(r["ra"], r["sentinel"])
+                self.assertEqual(r["sp"], r["init_sp"])
+                self.assertEqual(r["counter_after"], 2)
+
+    def test_zero_expected_rejected_with_0d_without_stock_call(self):
+        r = self.emu.execute(8, expected=b"\x00" * 8,
+                             token=verify_patch.AUTH_TOKEN, counter=2)
+        self.assertEqual(r["v0"], 0x0D)
+        self.assertEqual(r["stock_calls"], [])
+        self.assertEqual(r["expected_after"], b"\x00" * 8)
+        self.assertEqual(r["counter_after"], 2)
+        self.assertEqual(r["a0"], r["init_a0"])
+        self.assertEqual(r["a1"], r["init_a1"])
+        self.assertEqual(r["ra"], r["sentinel"])
+        self.assertEqual(r["sp"], r["init_sp"])
+
+    def test_each_expected_byte_nonzero_forwards_to_stock(self):
+        for idx in range(8):
+            with self.subTest(byte=idx):
+                expected = bytearray(8)
+                expected[idx] = 0x5A
+                r = self.emu.execute(8, expected=bytes(expected))
+                self.assertEqual(r["v0"], 0)
+                self.assertEqual(len(r["stock_calls"]), 1)
+                call = r["stock_calls"][0]
+                self.assertEqual(call["len"], 8)
+                self.assertEqual(call["a1"], r["init_a1"])
+                self.assertEqual(call["token"],
+                                 verify_patch.AUTH_TOKEN)
+                self.assertEqual(r["a0"], r["init_a0"])
+                self.assertEqual(r["a1"], r["init_a1"])
+                self.assertEqual(r["ra"], r["sentinel"])
+                self.assertEqual(r["sp"], r["init_sp"])
+
+    def test_stock_return_codes_preserved(self):
+        for code in (0, 0x0D, 0x0E):
+            with self.subTest(code=code):
+                r = self.emu.execute(
+                    8, expected=verify_patch.AUTH_TOKEN, stock_ret=code)
+                self.assertEqual(r["v0"], code)
+                self.assertEqual(len(r["stock_calls"]), 1)
+                self.assertEqual(r["ra"], r["sentinel"])
+                self.assertEqual(r["sp"], r["init_sp"])
+
+    def test_full_verifier_auth_guard_suite(self):
+        v = verify_patch.Verifier(verbose=False)
+        verify_patch.emulate_auth_guard(v, self.guard, self.expected)
+        self.assertGreater(v.pass_count, 60)
+
+    def test_integration_with_actual_stock_auth_code(self):
+        if not self.stock_path.is_file():
+            self.skipTest("build/elite.bin not present")
+        stock_inner = self.stock_path.read_bytes()
+        code = stock_inner[
+            verify_patch.STOCK_AUTH_V2_OFFSET:
+            verify_patch.STOCK_AUTH_V2_OFFSET +
+            verify_patch.STOCK_AUTH_V2_SIZE]
+        emu = verify_patch.AuthGuardIntegrationEmulator(
+            self.guard, code, self.guard_vaddr, self.stock_handler)
+        token = verify_patch.AUTH_TOKEN
+        wrong = verify_patch.AUTH_WRONG_TOKEN
+        zero = b"\x00" * 8
+
+        # len 0 and 8 zero bytes with zero expected are rejected, no memcpy.
+        r = emu.execute(0, expected=zero, token=zero)
+        self.assertEqual(r["v0"], 5)
+        self.assertEqual(r["memcpy_calls"], [])
+        self.assertEqual(r["counter_after"], 0)
+        r = emu.execute(8, expected=zero, token=zero)
+        self.assertEqual(r["v0"], 0x0D)
+        self.assertEqual(r["memcpy_calls"], [])
+        self.assertEqual(r["counter_after"], 0)
+
+        # Matching token after salt publishes accepted, counter reset.
+        r = emu.execute(8, expected=token, token=token, counter=2)
+        self.assertEqual(r["v0"], 0)
+        self.assertEqual(r["counter_after"], 0)
+        self.assertEqual(len(r["memcpy_calls"]), 1)
+        self.assertEqual(r["memcpy_calls"][0][2], 8)
+        self.assertTrue(r["memcmp_calls"])
+        self.assertEqual(r["memcmp_calls"][0][-1], 0)
+        self.assertEqual(r["lockout_calls"], [])
+
+        # Wrong token returns 0x0d and increments failure counter.
+        r = emu.execute(8, expected=token, token=wrong, counter=1)
+        self.assertEqual(r["v0"], 0x0D)
+        self.assertEqual(r["counter_after"], 2)
+        self.assertEqual(len(r["memcpy_calls"]), 1)
+        self.assertEqual(r["memcpy_calls"][0][2], 8)
+        self.assertEqual(r["lockout_calls"], [])
+        r = emu.execute(8, expected=token, token=wrong, counter=2)
+        self.assertEqual(r["v0"], 0x0D)
+        self.assertEqual(r["counter_after"], 3)
+        self.assertEqual(len(r["lockout_calls"]), 1)
+
+        # len > 8 never calls memcpy even when expected token is nonzero.
+        for bad_len in (9, 0xFFFF):
+            with self.subTest(req_len=bad_len):
+                r = emu.execute(bad_len, expected=token, token=token)
+                self.assertEqual(r["v0"], 5)
+                self.assertEqual(r["memcpy_calls"], [])
+                self.assertEqual(r["lockout_calls"], [])
+
+        # Active lockout is preserved without memcpy.
+        r = emu.execute(8, expected=token, token=token, counter=3)
+        self.assertEqual(r["v0"], 0x0E)
+        self.assertEqual(r["memcpy_calls"], [])
+
+        v = verify_patch.Verifier(verbose=False)
+        verify_patch.emulate_auth_guard_integration(
+            v, self.guard, self.expected, stock_inner)
+        self.assertGreater(v.pass_count, 20)
+
+
+class ParserGuardEmulationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory(prefix="gs116-parser-guard-emu-")
+        cls.tmp = Path(cls._td.name)
+        cls.manifest = sf.fwimage.load_manifest()
+        cls.guard, cls.build_stdout = sf.build_test_parser_guard_handler(
+            cls.tmp / "nsdp_parser_guard.bin")
+        cls.e = verify_patch.expected_from_manifest(cls.manifest)
+        cls.emu = verify_patch.ParserGuardEmulator(
+            cls.guard,
+            sf.fwimage.mconst(cls.manifest, "nsdp_parser_guard_vaddr"),
+            sf.fwimage.mconst(cls.manifest, "nsdp_header_guard_vaddr"),
+            sf.fwimage.mconst(cls.manifest, "nsdp_value_guard_vaddr"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+
+    def test_header_guard_boundary(self):
+        for s1, s4, expected in (
+            (0x20, 0x24, 1),
+            (0x20, 0x25, 1),
+            (0x20, 0x23, 0),
+            (0x20, 0x20, 0),
+            (0xFFFF, 0x10003, 1),
+            (0xFFFF, 0x10002, 0),
+        ):
+            with self.subTest(s1=s1, s4=s4):
+                r = self.emu.execute("header", s1=s1, s4=s4)
+                self.assertTrue(r["stopped_at_stock_branch"])
+                self.assertEqual(r["v0"], expected)
+
+    def test_value_guard_valid_transition_and_wrap_reject(self):
+        cases = [
+            (0x44, 0x30, 0x40, 1),
+            (0x34, 0x30, 0x34, 1),
+            (0x34, 0x30, 0x33, 0),
+            (0x40, 0x40, 0x40, 0),
+            (0x41, 0x41, 0x40, 0),
+            (0x10000, 0x0000, 0x40, 0),
+            (0x1FFFD, 0x30, 0x40, 0),
+            (0x1FFFD, 0xFFFD, 0xFFFF, 0),
+        ]
+        for v0_in, s1, s4, expected in cases:
+            with self.subTest(v0=v0_in, s1=s1, s4=s4):
+                r = self.emu.execute(
+                    "value", s1=s1, s4=s4, v0=v0_in)
+                self.assertTrue(r["stopped_at_stock_branch"])
+                self.assertEqual(r["v0"], expected)
+
+    def test_full_verifier_parser_guard_suite(self):
+        stock_path = sf.REPO_ROOT / "build" / "elite.bin"
+        stock_inner = stock_path.read_bytes() if stock_path.is_file() else None
+        v = verify_patch.Verifier(verbose=False)
+        verify_patch.emulate_parser_guard(
+            v, self.guard, self.e, stock_inner)
+        self.assertGreater(v.pass_count, 10)
+
+
 if __name__ == "__main__":
     unittest.main()

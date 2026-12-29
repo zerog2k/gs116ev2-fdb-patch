@@ -27,6 +27,14 @@ ALIASES = ("GS116Ev2", "JGS524Ev2", "JGS516PE", "JGS524PE")
 AUTH_TOKEN = bytes.fromhex("0123456789abcdef")
 AUTH_WRONG_TOKEN = bytes.fromhex("0011223344556677")
 DEFAULT_AUTH_V2_HANDLER = 0xC0045764
+DEFAULT_AUTH_V2_GUARD = 0xC0165030
+STOCK_AUTH_V2_OFFSET = 0x45764
+STOCK_AUTH_V2_SIZE = 0xB0
+STOCK_AUTH_V2_FIXED_SITES = {
+    0x43754: bytes.fromhex("0234102b"),
+    0x43848: bytes.fromhex("08010dd7"),
+    0x4384c: bytes.fromhex("0234102b"),
+}
 
 
 class VerificationError(AssertionError):
@@ -70,7 +78,13 @@ def normalize_expected(raw: dict) -> dict:
     out = dict(raw)
     for k in ("gzip_mtime", "descriptor_offset", "tlv_id", "handler_offset",
               "handler_vaddr", "fdb_getnext_vaddr",
-              "auth_v2_handler_vaddr",
+              "auth_v2_handler_vaddr", "auth_v2_descriptor_offset",
+              "auth_v2_guard_offset", "auth_v2_guard_vaddr",
+              "nsdp_parser_guard_offset", "nsdp_parser_guard_vaddr",
+              "nsdp_header_guard_vaddr", "nsdp_value_guard_vaddr",
+              "nsdp_parse_header_patch_offset",
+              "nsdp_parse_value_patch_offset",
+              "nsdp_parse_value_delay_patch_offset",
               "port_name_tlv_id", "port_name_descriptor_offset",
               "port_name_handler_offset", "port_name_handler_vaddr",
               "port_name_set_handler_offset", "port_name_set_handler_vaddr",
@@ -79,6 +93,8 @@ def normalize_expected(raw: dict) -> dict:
         if k in out and isinstance(out[k], str):
             out[k] = int(out[k], 0)
     for k in ("stock_inner_size", "handler_size", "descriptor_entry",
+              "auth_v2_descriptor_entry", "auth_v2_guard_size",
+              "nsdp_parser_guard_size",
               "port_name_handler_size", "port_name_set_handler_size",
               "port_name_descriptor_entry",
               "gzip_xfl", "gzip_os"):
@@ -108,6 +124,24 @@ def expected_from_manifest(manifest: dict) -> dict:
         "fdb_getnext_vaddr": manifest["fdb_getnext_vaddr"],
         "auth_v2_handler_vaddr": manifest.get(
             "auth_v2_handler_vaddr", f"0x{DEFAULT_AUTH_V2_HANDLER:08x}"),
+        "auth_v2_descriptor_entry": manifest["auth_v2_descriptor_entry"],
+        "auth_v2_descriptor_offset": manifest["auth_v2_descriptor_offset"],
+        "auth_v2_guard_offset": manifest["auth_v2_guard_offset"],
+        "auth_v2_guard_vaddr": manifest["auth_v2_guard_vaddr"],
+        "auth_v2_guard_sha256": manifest["auth_v2_guard_sha256"],
+        "auth_v2_guard_size": manifest["auth_v2_guard_size"],
+        "nsdp_parser_guard_offset": manifest["nsdp_parser_guard_offset"],
+        "nsdp_parser_guard_vaddr": manifest["nsdp_parser_guard_vaddr"],
+        "nsdp_parser_guard_sha256": manifest["nsdp_parser_guard_sha256"],
+        "nsdp_parser_guard_size": manifest["nsdp_parser_guard_size"],
+        "nsdp_header_guard_vaddr": manifest["nsdp_header_guard_vaddr"],
+        "nsdp_value_guard_vaddr": manifest["nsdp_value_guard_vaddr"],
+        "nsdp_parse_header_patch_offset":
+            manifest["nsdp_parse_header_patch_offset"],
+        "nsdp_parse_value_patch_offset":
+            manifest["nsdp_parse_value_patch_offset"],
+        "nsdp_parse_value_delay_patch_offset":
+            manifest["nsdp_parse_value_delay_patch_offset"],
         "port_name_tlv_id": manifest["port_name_tlv_id"],
         "port_name_descriptor_entry": manifest["port_name_descriptor_entry"],
         "port_name_descriptor_offset": manifest["port_name_descriptor_offset"],
@@ -228,13 +262,37 @@ def check_port_name_descriptor(v: Verifier, inner: bytes, e: dict) -> None:
          f"0x{e['port_name_set_handler_vaddr']:08x}")
 
 
+def check_auth_descriptor(v: Verifier, inner: bytes, e: dict) -> None:
+    desc_off = e["auth_v2_descriptor_offset"]
+    raw = inner[desc_off:desc_off + 16]
+    tid, f2, flags, get_type, reserved, get_h, set_h = struct.unpack(
+        ">HHBBHII", raw)
+    v.emit(f"--- auth-v2 descriptor entry "
+           f"{e['auth_v2_descriptor_entry']}: {raw.hex()}")
+    v.ok(e["auth_v2_descriptor_entry"] == 23,
+         "auth-v2 descriptor entry index is 23")
+    expected_raw = struct.pack(
+        ">HHBBHII", 0x001A, 0x0008, 0x02, 0x00, 0x0000,
+        0, e["auth_v2_guard_vaddr"])
+    v.ok(raw == expected_raw, "auth-v2 descriptor raw bytes exact")
+    v.ok(tid == 0x001A, "auth-v2 descriptor id == 0x001a")
+    v.ok(f2 == 0x0008, "auth-v2 descriptor f2 == 0x0008")
+    v.ok(flags == 0x02, "auth-v2 descriptor flags == 0x02 (write allowed)")
+    v.ok(get_type == 0x00, "auth-v2 descriptor get_type == 0")
+    v.ok(reserved == 0, "auth-v2 descriptor reserved == 0")
+    v.ok(get_h == 0, "auth-v2 descriptor get_handler == 0")
+    v.ok(set_h == e["auth_v2_guard_vaddr"],
+         f"auth-v2 descriptor set_handler == guard "
+         f"0x{e['auth_v2_guard_vaddr']:08x}")
+
+
 def check_handler_disassembly(v: Verifier, handler: bytes, e: dict,
                               disasm_output: str | None = None) -> None:
     import capstone
 
     handler_vaddr = e["handler_vaddr"]
     fdb_getnext = e["fdb_getnext_vaddr"]
-    auth_v2_handler = e["auth_v2_handler_vaddr"]
+    auth_v2_guard = e["auth_v2_guard_vaddr"]
     md = capstone.Cs(
         capstone.CS_ARCH_MIPS,
         capstone.CS_MODE_MIPS32 | capstone.CS_MODE_BIG_ENDIAN)
@@ -261,7 +319,7 @@ def check_handler_disassembly(v: Verifier, handler: bytes, e: dict,
                   "blez", "bltz", "bgezal", "bltzal"):
             target = ins.operands[-1].imm
             if mn == "jal":
-                if target not in (fdb_getnext, auth_v2_handler):
+                if target not in (fdb_getnext, auth_v2_guard):
                     raise VerificationError(
                         f"jal at {ins.address:#x} targets unexpected "
                         f"{target:#x}")
@@ -273,8 +331,8 @@ def check_handler_disassembly(v: Verifier, handler: bytes, e: dict,
                         f"outside handler")
                 branches.append((ins.address, mn, target))
     v.ok(len(jals) == 2 and
-         [target for _, target in jals] == [auth_v2_handler, fdb_getnext],
-         f"exactly two calls in order: auth handler 0x{auth_v2_handler:08x} "
+         [target for _, target in jals] == [auth_v2_guard, fdb_getnext],
+         f"exactly two calls in order: auth-v2 guard 0x{auth_v2_guard:08x} "
          f"at {jals[0][0]:#x}, fdb_mac_getnext 0x{fdb_getnext:08x} at "
          f"{jals[1][0]:#x}")
     v.ok(len(branches) > 0,
@@ -656,6 +714,213 @@ def check_port_name_set_handler_disassembly(
                         f"{ins.mnemonic} {ins.op_str}\n")
 
 
+def check_auth_guard_disassembly(
+        v: Verifier, handler: bytes, e: dict,
+        disasm_output: str | None = None) -> None:
+    import capstone
+
+    guard_vaddr = e["auth_v2_guard_vaddr"]
+    stock_handler = e["auth_v2_handler_vaddr"]
+    md = capstone.Cs(
+        capstone.CS_ARCH_MIPS,
+        capstone.CS_MODE_MIPS32 | capstone.CS_MODE_BIG_ENDIAN)
+    md.detail = True
+    insns = list(md.disasm(handler, guard_vaddr))
+    v.ok(sum(i.size for i in insns) == len(handler),
+         f"capstone disassembles all {len(handler)} auth-v2 guard bytes")
+    start = guard_vaddr
+    end = guard_vaddr + len(handler)
+    branches = []
+    js = []
+    lbu_addrs = []
+    lui_regs = {}
+    jr_count = 0
+    for ins in insns:
+        mn = ins.mnemonic
+        if mn == "jr":
+            if ins.op_str.strip() != "$ra":
+                raise VerificationError(
+                    f"guest jr at {ins.address:#x} only returns via $ra")
+            jr_count += 1
+        if "$gp" in ins.op_str:
+            raise VerificationError(
+                f"auth guard {ins.address:#x}: no $gp reference")
+        if mn in ("jal", "jalr", "syscall", "break"):
+            raise VerificationError(
+                f"auth guard {ins.address:#x}: no jal/jalr/syscall/break")
+        if mn == "lui":
+            reg = ins.operands[0].reg
+            lui_regs[reg] = (ins.operands[1].imm & 0xFFFF) << 16
+        if mn == "lbu":
+            mem = ins.operands[1].mem
+            base = lui_regs.get(mem.base)
+            if base is not None:
+                lbu_addrs.append((base + mem.disp) & 0xFFFFFFFF)
+        if mn == "lw":
+            mem = ins.operands[1].mem
+            base = lui_regs.get(mem.base)
+            if base is not None:
+                addr = (base + mem.disp) & 0xFFFFFFFF
+                if 0xDD00C043 <= addr <= 0xDD00C04A:
+                    raise VerificationError(
+                        f"auth guard {ins.address:#x}: lw from unaligned "
+                        f"expected token address 0x{addr:08x}")
+        if mn in ("j", "jal", "beq", "bne", "beqz", "bnez", "bgez", "bgtz",
+                  "blez", "bltz", "bgezal", "bltzal"):
+            target = ins.operands[-1].imm
+            if mn == "j":
+                if target != stock_handler:
+                    raise VerificationError(
+                        f"auth guard j at {ins.address:#x} targets "
+                        f"{target:#x}, expected {stock_handler:#x}")
+                js.append((ins.address, target))
+            else:
+                if not (start <= target < end):
+                    raise VerificationError(
+                        f"auth guard {mn} at {ins.address:#x} -> "
+                        f"{target:#x} outside guard")
+                branches.append((ins.address, mn, target))
+    v.ok(len(js) == 1 and js[0][1] == stock_handler,
+         f"auth-v2 guard tail-jumps once to stock auth handler "
+         f"0x{stock_handler:08x}")
+    v.ok(len(branches) >= 2,
+         f"auth-v2 guard has {len(branches)} internal branch(es)")
+    v.ok(jr_count == 2,
+         "auth-v2 guard returns via jr $ra on its two early-reject paths")
+    v.ok(all("$gp" not in i.op_str for i in insns) and
+         all(i.mnemonic not in ("jal", "jalr", "syscall", "break")
+             for i in insns),
+         "auth-v2 guard: no $gp, jal, jalr, syscall or break")
+    v.ok(all(i.mnemonic not in ("sb", "sh", "sw") for i in insns),
+         "auth-v2 guard never stores to stock auth state")
+    v.ok(len(lbu_addrs) == 8 and lbu_addrs == [
+        0xDD00C043 + i for i in range(8)],
+         "auth-v2 guard uses eight lbu loads covering expected token "
+         "0xdd00c043..0xdd00c04a in order")
+    mn_op = [(i.mnemonic, i.op_str) for i in insns]
+    v.ok(("lhu", "$t0, 0($a0)") in mn_op and
+         ("addiu", "$t1, $zero, 8") in mn_op and
+         any(m == "bne" and o.startswith("$t0, $t1, ") for m, o in mn_op),
+         "auth-v2 guard requires request length exactly 8")
+    v.ok(("addiu", "$v0, $zero, 5") in mn_op and
+         ("addiu", "$v0, $zero, 0xd") in mn_op,
+         "auth-v2 guard returns 5 for bad length and 0x0d for zero "
+         "uninitialized expected token")
+    v.ok(sum(1 for i in insns if i.mnemonic == "or") >= 7,
+         "auth-v2 guard OR-reduces all eight expected token bytes")
+    v.emit(f"    auth-v2 guard instructions={len(insns)} "
+           f"branches={len(branches)} jumps={len(js)}")
+    if disasm_output:
+        with open(disasm_output + ".auth_guard", "w", encoding="ascii") as f:
+            for ins in insns:
+                f.write(f"{ins.address:08x}: {ins.bytes.hex()} "
+                        f"{ins.mnemonic} {ins.op_str}\n")
+
+
+def check_parser_guard_disassembly(
+        v: Verifier, handler: bytes, e: dict,
+        disasm_output: str | None = None) -> None:
+    import capstone
+
+    guard_vaddr = e["nsdp_parser_guard_vaddr"]
+    header_vaddr = e["nsdp_header_guard_vaddr"]
+    value_vaddr = e["nsdp_value_guard_vaddr"]
+    stock_loop_branch = 0xC004375C
+    md = capstone.Cs(
+        capstone.CS_ARCH_MIPS,
+        capstone.CS_MODE_MIPS32 | capstone.CS_MODE_BIG_ENDIAN)
+    md.detail = True
+    insns = list(md.disasm(handler, guard_vaddr))
+    v.ok(sum(i.size for i in insns) == len(handler),
+         f"capstone disassembles all {len(handler)} parser guard bytes")
+    v.ok(header_vaddr == guard_vaddr,
+         "nsdp_header_guard entry equals parser guard base address")
+    start = guard_vaddr
+    end = guard_vaddr + len(handler)
+    v.ok(start <= value_vaddr < end and value_vaddr % 4 == 0,
+         "nsdp_value_guard entry lies inside parser guard at an aligned "
+         "address")
+    branches = []
+    js = []
+    for ins in insns:
+        mn = ins.mnemonic
+        if "$gp" in ins.op_str:
+            raise VerificationError(
+                f"parser guard {ins.address:#x}: no $gp reference")
+        if mn in ("jal", "jalr", "syscall", "break"):
+            raise VerificationError(
+                f"parser guard {ins.address:#x}: no jal/jalr/syscall/break")
+        if mn in ("j", "jal", "beq", "bne", "beqz", "bnez", "bgez", "bgtz",
+                  "blez", "bltz", "bgezal", "bltzal"):
+            target = ins.operands[-1].imm
+            if mn == "j":
+                if target != stock_loop_branch:
+                    raise VerificationError(
+                        f"parser guard j at {ins.address:#x} targets "
+                        f"{target:#x}, expected {stock_loop_branch:#x}")
+                js.append((ins.address, target))
+            else:
+                if not (start <= target < end):
+                    raise VerificationError(
+                        f"parser guard {mn} at {ins.address:#x} -> "
+                        f"{target:#x} outside guard")
+                branches.append((ins.address, mn, target))
+    v.ok(len(js) == 3 and all(t == stock_loop_branch for _, t in js),
+         "parser guard has three j instructions, all returning to stock "
+         "parser branch 0xc004375c")
+    v.ok(len(branches) >= 1,
+         f"parser guard has {len(branches)} internal branch(es)")
+    v.ok(all("$gp" not in i.op_str for i in insns) and
+         all(i.mnemonic not in ("jal", "jalr", "syscall", "break")
+             for i in insns),
+         "parser guard: no $gp, jal, jalr, syscall or break")
+
+    by_addr = {i.address: i for i in insns}
+    header_seq = [by_addr.get(header_vaddr + 4 * k) for k in range(5)]
+    v.ok(all(header_seq) and
+         [(i.mnemonic, i.op_str) for i in header_seq] == [
+             ("addiu", "$v0, $s1, 4"),
+             ("sltu", "$v0, $s4, $v0"),
+             ("xori", "$v0, $v0, 1"),
+             ("j", f"0x{stock_loop_branch:08x}"),
+             ("nop", ""),
+         ],
+         "header guard checks s1+4 <= s4 and jumps to stock branch")
+
+    value_insns = [i for i in insns if i.address >= value_vaddr]
+    v.ok(len(value_insns) == 13,
+         "value guard contains wrap check, next-header bounds check and "
+         "overflow path")
+    v_ops = [(i.mnemonic, i.op_str) for i in value_insns]
+    reject_target = value_vaddr + 0x28
+    v.ok(v_ops == [
+        ("srl", "$t0, $v0, 0x10"),
+        ("bnez", f"$t0, 0x{reject_target:08x}"),
+        ("nop", ""),
+        ("addiu", "$t0, $s1, 4"),
+        ("sltu", "$t0, $s4, $t0"),
+        ("bnez", f"$t0, 0x{reject_target:08x}"),
+        ("nop", ""),
+        ("addiu", "$v0, $zero, 1"),
+        ("j", f"0x{stock_loop_branch:08x}"),
+        ("nop", ""),
+        ("move", "$v0, $zero"),
+        ("j", f"0x{stock_loop_branch:08x}"),
+        ("nop", ""),
+    ], "value guard rejects 16-bit wrap and next-header overflow, sets "
+       "v0=1/0, and returns to stock branch")
+    v.ok(len(insns) == (len(handler) // 4),
+         "parser guard has no skipped/unexpected words")
+    v.emit(f"    parser guard instructions={len(insns)} "
+           f"branches={len(branches)} jumps={len(js)} "
+           f"value_guard=0x{value_vaddr:08x}")
+    if disasm_output:
+        with open(disasm_output + ".parser_guard", "w", encoding="ascii") as f:
+            for ins in insns:
+                f.write(f"{ins.address:08x}: {ins.bytes.hex()} "
+                        f"{ins.mnemonic} {ins.op_str}\n")
+
+
 class HandlerEmulator:
     """Emulate the handler under Unicorn with synthetic fdb/auth stubs.
 
@@ -666,14 +931,14 @@ class HandlerEmulator:
     """
 
     def __init__(self, handler: bytes, handler_vaddr: int, fdb_getnext: int,
-                 auth_v2_handler: int = DEFAULT_AUTH_V2_HANDLER):
+                 auth_v2_guard: int = DEFAULT_AUTH_V2_GUARD):
         self.handler = handler
         self.handler_vaddr = handler_vaddr
         self.fdb_getnext = fdb_getnext
-        self.auth_v2_handler = auth_v2_handler
+        self.auth_v2_guard = auth_v2_guard
         self.base = handler_vaddr & 0x0FFFFFFF
         self.stub = fdb_getnext & 0x0FFFFFFF
-        self.auth_stub = auth_v2_handler & 0x0FFFFFFF
+        self.auth_stub = auth_v2_guard & 0x0FFFFFFF
         self.stack = 0x10000000
         self.data = 0x11000000
         self.sentinel = 0x20000000
@@ -757,7 +1022,7 @@ class HandlerEmulator:
         if len(token) != 8:
             raise ValueError("synthetic auth token must be exactly 8 bytes")
         uc = Uc(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN)
-        uc.mem_map(self.base & ~0xFFF, 0x2000)
+        uc.mem_map(self.base & ~0xFFF, 0x1000)
         uc.mem_map(self.stub & ~0xFFF, 0x2000)
         uc.mem_map(self.auth_stub & ~0xFFF, 0x2000)
         uc.mem_map(self.stack, 0x10000)
@@ -854,8 +1119,8 @@ class HandlerEmulator:
 
 def emulate_handler(v: Verifier, handler: bytes, handler_vaddr: int = 0xC0164A00,
                     fdb_getnext: int = 0xC0038C44,
-                    auth_v2_handler: int = DEFAULT_AUTH_V2_HANDLER) -> None:
-    emu = HandlerEmulator(handler, handler_vaddr, fdb_getnext, auth_v2_handler)
+                    auth_v2_guard: int = DEFAULT_AUTH_V2_GUARD) -> None:
+    emu = HandlerEmulator(handler, handler_vaddr, fdb_getnext, auth_v2_guard)
 
     def run_case(req_len, start_value, tables, token=AUTH_TOKEN,
                  auth_mode="valid"):
@@ -1065,6 +1330,495 @@ def emulate_handler(v: Verifier, handler: bytes, handler_vaddr: int = 0xC0164A00
                 break
             start = nxt
     v.emit("    Unicorn protocol emulation: all auth/id/fallback cases passed")
+
+
+def _lui_high_relocation_map(segments: list[tuple[bytes, int]]) -> dict:
+    """Find high-address LUI instructions for Unicorn's low-address limit.
+
+    Unicorn's MIPS32 CPU model cannot access addresses >= 0x80000000 (data or
+    code).  Existing emulation relocates code under the low 28 bits and uses
+    hooks for high absolute targets.  The auth guard / stock auth handler also
+    load the stock NSDP state base with LUI 0xdd01/0xdd00; hooks rewrite only
+    those LUI base values to the same low-28-bit alias so the actual remaining
+    instruction bytes execute unmodified.
+    """
+    import capstone
+    import unicorn.mips_const as mc
+
+    md = capstone.Cs(
+        capstone.CS_ARCH_MIPS,
+        capstone.CS_MODE_MIPS32 | capstone.CS_MODE_BIG_ENDIAN)
+    md.detail = True
+    out = {}
+    for code, vaddr in segments:
+        for ins in md.disasm(code, vaddr):
+            if ins.mnemonic != "lui":
+                continue
+            immediate = ins.operands[1].imm & 0xFFFF
+            if immediate < 0x8000:
+                continue
+            regname = ins.op_str.split(",")[0].strip().lstrip("$").upper()
+            reg = getattr(mc, "UC_MIPS_REG_" + regname)
+            low_base = ((immediate << 16) & 0x0FFFFFFF)
+            out[ins.address & 0x0FFFFFFF] = (reg, low_base)
+    return out
+
+
+class AuthGuardEmulator:
+    """Execute actual TLV 0x001a guard bytes with only stock auth stubbed."""
+
+    def __init__(self, guard: bytes, guard_vaddr: int = DEFAULT_AUTH_V2_GUARD,
+                 stock_handler: int = DEFAULT_AUTH_V2_HANDLER):
+        self.guard = guard
+        self.guard_vaddr = guard_vaddr
+        self.stock_handler = stock_handler
+        self.base = guard_vaddr & 0x0FFFFFFF
+        self.stock_low = stock_handler & 0x0FFFFFFF
+        self.state_low = 0x0D00C000
+        self.expected_offset = 0x43
+        self.counter_offset = 0x4B
+        self.stack = 0x10000000
+        self.data = 0x11000000
+        self.sentinel = 0x20000000
+        self.lui_hooks = _lui_high_relocation_map(
+            [(guard, guard_vaddr)])
+
+    def execute(self, req_len: int, *, expected: bytes = b"\x00" * 8,
+                token: bytes = AUTH_TOKEN, token_ptr: int | None = None,
+                stock_ret: int = 0, counter: int = 0) -> dict:
+        from unicorn import (Uc, UC_ARCH_MIPS, UC_MODE_MIPS32,
+                             UC_MODE_BIG_ENDIAN, UC_HOOK_CODE)
+        from unicorn.mips_const import (
+            UC_MIPS_REG_V0, UC_MIPS_REG_A0, UC_MIPS_REG_A1,
+            UC_MIPS_REG_SP, UC_MIPS_REG_RA, UC_MIPS_REG_PC,
+            UC_MIPS_REG_T0, UC_MIPS_REG_T1, UC_MIPS_REG_T2)
+
+        if len(expected) != 8 or len(token) != 8:
+            raise ValueError("expected/token must be exactly 8 bytes")
+        uc = Uc(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN)
+        uc.mem_map(self.base & ~0xFFF, 0x2000)
+        uc.mem_map(self.stock_low & ~0xFFF, 0x2000)
+        uc.mem_map(self.state_low, 0x1000)
+        uc.mem_map(self.stack, 0x10000)
+        uc.mem_map(self.data, 0x1000)
+        uc.mem_map(self.sentinel, 0x1000)
+        uc.mem_write(self.base, self.guard)
+        uc.mem_write(self.state_low + self.expected_offset, expected)
+        uc.mem_write(self.state_low + self.counter_offset, bytes([counter]))
+        live_token_ptr = token_ptr
+        if live_token_ptr is None:
+            live_token_ptr = self.data + 0x200
+            uc.mem_write(live_token_ptr, token)
+        len_addr = self.data + 0x100
+        uc.mem_write(len_addr, struct.pack(">H", req_len))
+        stock_calls = []
+
+        def hook(uc_, addr, size, ud):
+            if addr in self.lui_hooks:
+                reg, low_base = self.lui_hooks[addr]
+                uc_.reg_write(reg, low_base)
+                uc_.reg_write(UC_MIPS_REG_PC, addr + 4)
+            elif addr == self.stock_low:
+                a0 = uc_.reg_read(UC_MIPS_REG_A0)
+                a1 = uc_.reg_read(UC_MIPS_REG_A1)
+                ra = uc_.reg_read(UC_MIPS_REG_RA)
+                sp = uc_.reg_read(UC_MIPS_REG_SP)
+                rec_len = struct.unpack(">H", uc_.mem_read(a0, 2))[0]
+                rec_tok = bytes(uc_.mem_read(a1, 8))
+                stock_calls.append({
+                    "a0": a0, "a1": a1, "ra": ra, "sp": sp,
+                    "len": rec_len, "token": rec_tok,
+                })
+                uc_.reg_write(UC_MIPS_REG_V0, stock_ret)
+                uc_.reg_write(UC_MIPS_REG_PC, ra)
+
+        uc.hook_add(UC_HOOK_CODE, hook)
+        init_sp = self.stack + 0x8000
+        uc.reg_write(UC_MIPS_REG_A0, len_addr)
+        uc.reg_write(UC_MIPS_REG_A1, live_token_ptr)
+        uc.reg_write(UC_MIPS_REG_SP, init_sp)
+        uc.reg_write(UC_MIPS_REG_RA, self.sentinel)
+        uc.reg_write(UC_MIPS_REG_T0, 0xAAAAAAAA)
+        uc.reg_write(UC_MIPS_REG_T1, 0xBBBBBBBB)
+        uc.reg_write(UC_MIPS_REG_T2, 0xCCCCCCCC)
+        uc.emu_start(self.base, self.sentinel, count=10000)
+        return {
+            "v0": uc.reg_read(UC_MIPS_REG_V0),
+            "a0": uc.reg_read(UC_MIPS_REG_A0),
+            "a1": uc.reg_read(UC_MIPS_REG_A1),
+            "ra": uc.reg_read(UC_MIPS_REG_RA),
+            "sp": uc.reg_read(UC_MIPS_REG_SP),
+            "pc": uc.reg_read(UC_MIPS_REG_PC),
+            "init_a0": len_addr,
+            "init_a1": live_token_ptr,
+            "init_sp": init_sp,
+            "sentinel": self.sentinel,
+            "stock_calls": stock_calls,
+            "expected_after": bytes(uc.mem_read(
+                self.state_low + self.expected_offset, 8)),
+            "counter_after": uc.mem_read(
+                self.state_low + self.counter_offset, 1)[0],
+        }
+
+
+class AuthGuardIntegrationEmulator:
+    """Execute the guard wrapper plus actual relocated stock TLV 0x001a code.
+
+    Only memcpy (0xc00a1858), memcmp (0xc00a1808) and the lockout callback
+    (0xc0001194) are stubbed; the wrapper and stock auth instruction bytes are
+    the actual firmware/handler bytes relocated under the low 28 bits.
+    """
+
+    def __init__(
+        self,
+        guard: bytes,
+        stock_auth_code: bytes,
+        guard_vaddr: int = DEFAULT_AUTH_V2_GUARD,
+        stock_handler: int = DEFAULT_AUTH_V2_HANDLER,
+        memcpy_vaddr: int = 0xC00A1858,
+        memcmp_vaddr: int = 0xC00A1808,
+        lockout_vaddr: int = 0xC0001194,
+    ):
+        self.guard = guard
+        self.stock_auth_code = stock_auth_code
+        self.guard_vaddr = guard_vaddr
+        self.stock_handler = stock_handler
+        self.base = guard_vaddr & 0x0FFFFFFF
+        self.stock_low = stock_handler & 0x0FFFFFFF
+        self.memcpy_low = memcpy_vaddr & 0x0FFFFFFF
+        self.memcmp_low = memcmp_vaddr & 0x0FFFFFFF
+        self.lockout_low = lockout_vaddr & 0x0FFFFFFF
+        self.state_low = 0x0D00C000
+        self.expected_offset = 0x43
+        self.counter_offset = 0x4B
+        self.stack = 0x10000000
+        self.data = 0x11000000
+        self.sentinel = 0x20000000
+        self.lui_hooks = _lui_high_relocation_map([
+            (guard, guard_vaddr),
+            (stock_auth_code, stock_handler),
+        ])
+
+    def execute(self, req_len: int, *, expected: bytes, token: bytes,
+                counter: int = 0, token_ptr: int | None = None) -> dict:
+        from unicorn import (Uc, UC_ARCH_MIPS, UC_MODE_MIPS32,
+                             UC_MODE_BIG_ENDIAN, UC_HOOK_CODE)
+        from unicorn.mips_const import (
+            UC_MIPS_REG_V0, UC_MIPS_REG_A0, UC_MIPS_REG_A1,
+            UC_MIPS_REG_A2, UC_MIPS_REG_SP, UC_MIPS_REG_RA,
+            UC_MIPS_REG_PC)
+
+        if len(expected) != 8 or len(token) != 8:
+            raise ValueError("expected/token must be exactly 8 bytes")
+        uc = Uc(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN)
+        uc.mem_map(self.base & ~0xFFF, 0x2000)
+        uc.mem_map(self.stock_low & ~0xFFF, 0x2000)
+        uc.mem_map(0x0A1000, 0x2000)
+        uc.mem_map(0x001000, 0x1000)
+        uc.mem_map(self.state_low, 0x1000)
+        uc.mem_map(self.stack, 0x10000)
+        uc.mem_map(self.data, 0x1000)
+        uc.mem_map(self.sentinel, 0x1000)
+        uc.mem_write(self.base, self.guard)
+        uc.mem_write(self.stock_low, self.stock_auth_code)
+        uc.mem_write(self.state_low + self.expected_offset, expected)
+        uc.mem_write(self.state_low + self.counter_offset, bytes([counter]))
+        live_token_ptr = token_ptr
+        if live_token_ptr is None:
+            live_token_ptr = self.data + 0x200
+            uc.mem_write(live_token_ptr, token)
+        len_addr = self.data + 0x100
+        uc.mem_write(len_addr, struct.pack(">H", req_len))
+        memcpy_calls = []
+        memcmp_calls = []
+        lockout_calls = []
+
+        def stub_return(uc_, ret):
+            uc_.reg_write(UC_MIPS_REG_V0, ret)
+            uc_.reg_write(UC_MIPS_REG_PC, uc_.reg_read(UC_MIPS_REG_RA))
+
+        def hook(uc_, addr, size, ud):
+            if addr in self.lui_hooks:
+                reg, low_base = self.lui_hooks[addr]
+                uc_.reg_write(reg, low_base)
+                uc_.reg_write(UC_MIPS_REG_PC, addr + 4)
+            elif addr == self.memcpy_low:
+                a0 = uc_.reg_read(UC_MIPS_REG_A0)
+                a1 = uc_.reg_read(UC_MIPS_REG_A1)
+                a2 = uc_.reg_read(UC_MIPS_REG_A2)
+                copy_n = min(a2, 0x100)
+                src = bytes(uc_.mem_read(a1, copy_n))
+                uc_.mem_write(a0, src)
+                memcpy_calls.append((a0, a1, a2, src))
+                stub_return(uc_, a0)
+            elif addr == self.memcmp_low:
+                a0 = uc_.reg_read(UC_MIPS_REG_A0)
+                a1 = uc_.reg_read(UC_MIPS_REG_A1)
+                a2 = uc_.reg_read(UC_MIPS_REG_A2)
+                compare_n = min(a2, 0x100)
+                left = bytes(uc_.mem_read(a0, compare_n))
+                right = bytes(uc_.mem_read(a1, compare_n))
+                ret = 0 if left == right else (-1 if left < right else 1)
+                memcmp_calls.append((a0, a1, a2, left, right, ret))
+                stub_return(uc_, ret)
+            elif addr == self.lockout_low:
+                lockout_calls.append((
+                    uc_.reg_read(UC_MIPS_REG_A0),
+                    uc_.reg_read(UC_MIPS_REG_A1)))
+                stub_return(uc_, 0)
+
+        uc.hook_add(UC_HOOK_CODE, hook)
+        init_sp = self.stack + 0x8000
+        uc.reg_write(UC_MIPS_REG_A0, len_addr)
+        uc.reg_write(UC_MIPS_REG_A1, live_token_ptr)
+        uc.reg_write(UC_MIPS_REG_SP, init_sp)
+        uc.reg_write(UC_MIPS_REG_RA, self.sentinel)
+        uc.emu_start(self.base, self.sentinel, count=100000)
+        return {
+            "v0": uc.reg_read(UC_MIPS_REG_V0),
+            "sp": uc.reg_read(UC_MIPS_REG_SP),
+            "init_sp": init_sp,
+            "ra": uc.reg_read(UC_MIPS_REG_RA),
+            "sentinel": self.sentinel,
+            "memcpy_calls": memcpy_calls,
+            "memcmp_calls": memcmp_calls,
+            "lockout_calls": lockout_calls,
+            "expected_after": bytes(uc.mem_read(
+                self.state_low + self.expected_offset, 8)),
+            "counter_after": uc.mem_read(
+                self.state_low + self.counter_offset, 1)[0],
+        }
+
+
+class ParserGuardEmulator:
+    """Emulate parser guard fragments (header and value guards)."""
+
+    def __init__(self, guard: bytes, guard_vaddr: int = 0xC01650B0,
+                 header_vaddr: int = 0xC01650B0,
+                 value_vaddr: int = 0xC01650C4):
+        self.guard = guard
+        self.base = guard_vaddr & 0x0FFFFFFF
+        self.header_low = header_vaddr & 0x0FFFFFFF
+        self.value_low = value_vaddr & 0x0FFFFFFF
+        self.stop_low = 0xC004375C & 0x0FFFFFFF
+        self.sentinel = 0x20000000
+
+    def execute(self, entry: str, *, s1: int, s4: int,
+                v0: int = 0) -> dict:
+        from unicorn import (Uc, UC_ARCH_MIPS, UC_MODE_MIPS32,
+                             UC_MODE_BIG_ENDIAN, UC_HOOK_CODE)
+        from unicorn.mips_const import (
+            UC_MIPS_REG_V0, UC_MIPS_REG_S1, UC_MIPS_REG_S4,
+            UC_MIPS_REG_PC)
+        if entry == "header":
+            begin = self.header_low
+        elif entry == "value":
+            begin = self.value_low
+        else:
+            raise ValueError(f"unknown parser guard entry {entry!r}")
+        uc = Uc(UC_ARCH_MIPS, UC_MODE_MIPS32 | UC_MODE_BIG_ENDIAN)
+        uc.mem_map(self.base & ~0xFFF, 0x2000)
+        uc.mem_map(self.stop_low & ~0xFFF, 0x1000)
+        uc.mem_write(self.base, self.guard)
+        stopped = []
+
+        def hook(uc_, addr, size, ud):
+            if addr == self.stop_low:
+                stopped.append(addr)
+                uc_.emu_stop()
+
+        uc.hook_add(UC_HOOK_CODE, hook)
+        uc.reg_write(UC_MIPS_REG_S1, s1)
+        uc.reg_write(UC_MIPS_REG_S4, s4)
+        uc.reg_write(UC_MIPS_REG_V0, v0)
+        uc.emu_start(begin, self.sentinel, count=1000)
+        return {
+            "v0": uc.reg_read(UC_MIPS_REG_V0),
+            "pc": uc.reg_read(UC_MIPS_REG_PC),
+            "stopped_at_stock_branch": bool(stopped),
+        }
+
+
+def emulate_auth_guard(v: Verifier, guard: bytes, e: dict) -> None:
+    guard_vaddr = e["auth_v2_guard_vaddr"]
+    stock_handler = e["auth_v2_handler_vaddr"]
+    emu = AuthGuardEmulator(guard, guard_vaddr, stock_handler)
+
+    def check_abi(r, req_len, token_ptr, *, stock_expected):
+        v.ok(r["pc"] == r["sentinel"], "auth-v2 guard returns to $ra")
+        v.ok(r["a0"] == r["init_a0"] and r["a1"] == r["init_a1"],
+             "auth-v2 guard preserves $a0 and $a1")
+        v.ok(r["ra"] == r["sentinel"] and r["sp"] == r["init_sp"],
+             "auth-v2 guard preserves $ra and $sp")
+        if stock_expected:
+            v.ok(len(r["stock_calls"]) == 1,
+                 f"auth-v2 guard forwards len={req_len} to stock auth stub")
+            if r["stock_calls"]:
+                call = r["stock_calls"][0]
+                v.ok(call["len"] == 8 and call["a1"] == token_ptr and
+                     len(call["token"]) == 8,
+                     "stock auth stub receives len=8 and original token "
+                     "pointer")
+        else:
+            v.ok(r["stock_calls"] == [],
+                 f"auth-v2 guard rejects len={req_len} without stock auth "
+                 "call")
+
+    for bad_len in (0, 7, 9, 0xFFFF):
+        r = emu.execute(bad_len, token_ptr=0xDEAD0000)
+        check_abi(r, bad_len, 0xDEAD0000, stock_expected=False)
+        v.ok(r["v0"] == 5,
+             f"auth-v2 guard len={bad_len}: returns 5 (value error) without "
+             "reading unmapped token pointer")
+        v.ok(r["expected_after"] == b"\x00" * 8 and r["counter_after"] == 0,
+             f"auth-v2 guard len={bad_len}: stock auth state unchanged")
+
+    zero = b"\x00" * 8
+    r = emu.execute(8, expected=zero, token_ptr=0xDEAD0000)
+    check_abi(r, 8, 0xDEAD0000, stock_expected=False)
+    v.ok(r["v0"] == 0x0D and r["expected_after"] == zero and
+         r["counter_after"] == 0,
+         "auth-v2 guard rejects all-zero uninitialized expected token with "
+         "0x0d and no stock call/state change")
+
+    for idx in range(8):
+        expected = bytearray(8)
+        expected[idx] = 1
+        r = emu.execute(8, expected=bytes(expected))
+        check_abi(r, 8, r["init_a1"], stock_expected=True)
+        v.ok(r["v0"] == 0 and r["expected_after"] == bytes(expected),
+             f"auth-v2 guard forwards when expected byte {idx} is sole "
+             "nonzero byte")
+
+    for code in (0, 0x0D, 0x0E):
+        r = emu.execute(8, expected=AUTH_TOKEN, stock_ret=code)
+        check_abi(r, 8, r["init_a1"], stock_expected=True)
+        v.ok(r["v0"] == code,
+             f"auth-v2 guard returns stock auth result 0x{code:02x} "
+             "unchanged")
+    v.emit("    Unicorn auth-v2 guard emulation: all cases passed")
+
+
+def emulate_auth_guard_integration(
+        v: Verifier, guard: bytes, e: dict, stock_inner: bytes | None,
+) -> None:
+    if stock_inner is None:
+        raise VerificationError(
+            "stock inner image required for stock auth integration emulation")
+    end = STOCK_AUTH_V2_OFFSET + STOCK_AUTH_V2_SIZE
+    if len(stock_inner) < end:
+        raise VerificationError("stock inner too short for TLV 0x001a code")
+    stock_auth_code = stock_inner[STOCK_AUTH_V2_OFFSET:end]
+    emu = AuthGuardIntegrationEmulator(
+        guard, stock_auth_code,
+        e["auth_v2_guard_vaddr"], e["auth_v2_handler_vaddr"])
+
+    zero = b"\x00" * 8
+    for label, req_len, expected, token in [
+        ("len=0 zero expected", 0, zero, zero),
+        ("len=8 zero token zero expected", 8, zero, zero),
+        ("len=9 zero expected", 9, zero, zero),
+        ("len=0xffff published", 0xFFFF, AUTH_TOKEN, AUTH_TOKEN),
+    ]:
+        r = emu.execute(req_len, expected=expected, token=token)
+        v.ok(r["ra"] == r["sentinel"],
+             f"integration {label}: returns via stock/guard epilogue")
+        v.ok(r["sp"] == r["init_sp"] and r["ra"] == r["sentinel"],
+             f"integration {label}: stack and $ra preserved")
+        v.ok(r["memcpy_calls"] == [],
+             f"integration {label}: memcpy never called")
+        v.ok(r["counter_after"] == 0 and r["expected_after"] == expected,
+             f"integration {label}: stock auth state unchanged")
+        if req_len == 8 and expected == zero:
+            v.ok(r["v0"] == 0x0D,
+                 "integration len=8 zero token with zero expected: "
+                 "wrapper rejects with 0x0d")
+        else:
+            v.ok(r["v0"] == 5,
+                 f"integration {label}: wrapper rejects with 5")
+
+    token = AUTH_TOKEN
+    wrong = AUTH_WRONG_TOKEN
+    r = emu.execute(8, expected=token, token=token, counter=2)
+    v.ok(r["v0"] == 0 and r["counter_after"] == 0 and
+         r["memcmp_calls"] and r["memcmp_calls"][0][-1] == 0,
+         "integration valid token after salt: accepted, counter reset to 0")
+    v.ok(len(r["memcpy_calls"]) == 1 and r["memcpy_calls"][0][2] == 8,
+         "integration valid token: stock calls memcpy once with len=8")
+    v.ok(len(r["lockout_calls"]) == 0,
+         "integration valid token: lockout not called")
+
+    r = emu.execute(8, expected=token, token=wrong, counter=1)
+    v.ok(r["v0"] == 0x0D and r["counter_after"] == 2,
+         "integration wrong token: returns 0x0d and increments counter "
+         "1 -> 2")
+    v.ok(len(r["memcpy_calls"]) == 1 and r["memcpy_calls"][0][2] == 8,
+         "integration wrong token: stock memcpy len=8")
+    v.ok(len(r["lockout_calls"]) == 0,
+         "integration wrong token counter<3: lockout not called")
+
+    r = emu.execute(8, expected=token, token=wrong, counter=2)
+    v.ok(r["v0"] == 0x0D and r["counter_after"] == 3 and
+         len(r["lockout_calls"]) == 1,
+         "integration wrong token counter 2 -> 3: returns 0x0d and invokes "
+         "lockout callback")
+
+    r = emu.execute(8, expected=token, token=token, counter=3)
+    v.ok(r["v0"] == 0x0E and r["memcpy_calls"] == [],
+         "integration active lockout: returns 0x0e without memcpy")
+    v.emit("    Unicorn guard + stock auth integration: all cases passed")
+
+
+def emulate_parser_guard(v: Verifier, guard: bytes, e: dict,
+                         stock_inner: bytes | None = None) -> None:
+    emu = ParserGuardEmulator(
+        guard, e["nsdp_parser_guard_vaddr"],
+        e["nsdp_header_guard_vaddr"], e["nsdp_value_guard_vaddr"])
+
+    for s1, s4, expected in [
+        (0x20, 0x24, 1),
+        (0x20, 0x25, 1),
+        (0x20, 0x23, 0),
+        (0x20, 0x20, 0),
+        (0xFFFF, 0x10003, 1),
+        (0xFFFF, 0x10002, 0),
+    ]:
+        r = emu.execute("header", s1=s1, s4=s4)
+        v.ok(r["stopped_at_stock_branch"] and r["v0"] == expected,
+             f"header guard s1={s1:#x} s4={s4:#x}: v0={expected}")
+
+    for label, v0_in, s1, s4, expected in [
+        ("valid transition", 0x44, 0x30, 0x40, 1),
+        ("header exactly fits", 0x34, 0x30, 0x34, 1),
+        ("header one byte past frame", 0x34, 0x30, 0x33, 0),
+        ("next offset == length", 0x40, 0x40, 0x40, 0),
+        ("next offset > length", 0x41, 0x41, 0x40, 0),
+        ("exact 16-bit wrap", 0x10000, 0x0000, 0x40, 0),
+        ("wrap with s1<s4", 0x1FFFD, 0x30, 0x40, 0),
+        ("wrap s1==0xfffd", 0x1FFFD, 0xFFFD, 0xFFFF, 0),
+    ]:
+        r = emu.execute("value", s1=s1, s4=s4, v0=v0_in)
+        v.ok(r["stopped_at_stock_branch"] and r["v0"] == expected,
+             f"value guard {label}: entry v0={v0_in:#x} -> v0={expected}")
+
+    # Verify stock 0x43844 leaves v0 as the full pre-mask sum for the guard.
+    if stock_inner is not None and len(stock_inner) >= 0x43850:
+        import capstone
+        md = capstone.Cs(
+            capstone.CS_ARCH_MIPS,
+            capstone.CS_MODE_MIPS32 | capstone.CS_MODE_BIG_ENDIAN)
+        insns = list(md.disasm(stock_inner[0x43838:0x43850], 0xC0043838))
+        ops = [(i.mnemonic, i.op_str) for i in insns]
+        v.ok(ops == [
+            ("lhu", "$v0, 0x12a($sp)"),
+            ("addu", "$v0, $s1, $v0"),
+            ("addiu", "$v0, $v0, 4"),
+            ("andi", "$s1, $v0, 0xffff"),
+            ("j", "0xc004375c"),
+            ("sltu", "$v0, $s1, $s4"),
+        ], "stock parser computes full pre-mask v0 before masking s1 to 16 "
+            "bits")
+    v.emit("    Unicorn parser guard emulation: all cases passed")
 
 
 class PortNameEmulator:
@@ -1637,7 +2391,9 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
                disasm_output: str | None = None,
                run_emulation: bool = True,
                port_name_handler: bytes | None = None,
-               port_name_set_handler: bytes | None = None) -> Verifier:
+               port_name_set_handler: bytes | None = None,
+               auth_v2_guard: bytes | None = None,
+               nsdp_parser_guard: bytes | None = None) -> Verifier:
     if v is None:
         v = Verifier(verbose=True)
     e = normalize_expected(expected)
@@ -1649,6 +2405,14 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
         pns_off = e["port_name_set_handler_offset"]
         pns_size = e["port_name_set_handler_size"]
         port_name_set_handler = patched_inner[pns_off:pns_off + pns_size]
+    if auth_v2_guard is None:
+        ag_off = e["auth_v2_guard_offset"]
+        ag_size = e["auth_v2_guard_size"]
+        auth_v2_guard = patched_inner[ag_off:ag_off + ag_size]
+    if nsdp_parser_guard is None:
+        pg_off = e["nsdp_parser_guard_offset"]
+        pg_size = e["nsdp_parser_guard_size"]
+        nsdp_parser_guard = patched_inner[pg_off:pg_off + pg_size]
 
     v.ok(sha256(stock_outer) == e["stock_outer_sha256"],
          "stock outer SHA-256 matches expected stock image")
@@ -1739,19 +2503,28 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
     # Inner diff proof / boundaries.
     desc_off = e["descriptor_offset"]
     pn_desc_off = e["port_name_descriptor_offset"]
+    auth_desc_off = e["auth_v2_descriptor_offset"]
     handler_off = e["handler_offset"]
     pn_handler_off = e["port_name_handler_offset"]
     pns_handler_off = e["port_name_set_handler_offset"]
+    ag_handler_off = e["auth_v2_guard_offset"]
+    pg_handler_off = e["nsdp_parser_guard_offset"]
+    header_patch_off = e["nsdp_parse_header_patch_offset"]
+    value_patch_off = e["nsdp_parse_value_patch_offset"]
+    delay_patch_off = e["nsdp_parse_value_delay_patch_offset"]
     stock_len = e["stock_inner_size"]
     v.ok(handler_off >= stock_len, "handler offset at or after stock end")
     v.ok(pn_handler_off >= handler_off + len(handler),
          "port-name handler offset at or after FDB handler")
     v.ok(pns_handler_off >= pn_handler_off + len(port_name_handler),
          "port-name set handler offset at or after port-name get handler")
+    v.ok(ag_handler_off >= pns_handler_off + len(port_name_set_handler),
+         "auth-v2 guard offset at or after port-name set handler")
+    v.ok(pg_handler_off >= ag_handler_off + len(auth_v2_guard),
+         "parser guard offset at or after auth-v2 guard")
     v.ok(len(patched_inner) ==
-         pns_handler_off + len(port_name_set_handler),
-         "patched inner length == port-name set handler offset + handler "
-         "length")
+         pg_handler_off + len(nsdp_parser_guard),
+         "patched inner length == parser guard offset + parser guard length")
     v.ok(patched_inner[handler_off:handler_off + len(handler)] == handler,
          "handler appended at inner handler offset")
     v.ok(patched_inner[handler_off + len(handler):pn_handler_off] ==
@@ -1770,6 +2543,21 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
          port_name_set_handler,
          "port-name set handler appended at inner port-name set handler "
          "offset")
+    auth_gap_start = pns_handler_off + len(port_name_set_handler)
+    v.ok(patched_inner[auth_gap_start:ag_handler_off] ==
+         b"\x00" * (ag_handler_off - auth_gap_start),
+         "alignment gap between port-name set handler and auth guard is zero")
+    v.ok(patched_inner[ag_handler_off:
+                        ag_handler_off + len(auth_v2_guard)] == auth_v2_guard,
+         "auth-v2 guard appended at its inner offset")
+    parser_gap_start = ag_handler_off + len(auth_v2_guard)
+    v.ok(patched_inner[parser_gap_start:pg_handler_off] ==
+         b"\x00" * (pg_handler_off - parser_gap_start),
+         "alignment gap between auth guard and parser guard is zero")
+    v.ok(patched_inner[pg_handler_off:
+                        pg_handler_off + len(nsdp_parser_guard)] ==
+         nsdp_parser_guard,
+         "parser guard appended at its inner offset")
     v.ok(patched_inner[stock_len:handler_off] ==
          b"\x00" * (handler_off - stock_len),
          "alignment gap between stock end and handler offset is zero")
@@ -1777,6 +2565,10 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
         set(range(0x74, 0x79)) | set(range(0xDE, 0x100))
         | set(range(desc_off, desc_off + 16))
         | set(range(pn_desc_off, pn_desc_off + 16))
+        | set(range(auth_desc_off, auth_desc_off + 16))
+        | set(range(header_patch_off, header_patch_off + 4))
+        | set(range(value_patch_off, value_patch_off + 4))
+        | set(range(delay_patch_off, delay_patch_off + 4))
     )
     diffs = [i for i in range(stock_len)
              if stock_inner[i] != patched_inner[i]]
@@ -1791,10 +2583,38 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
                         if pn_desc_off <= i < pn_desc_off + 16]
     v.ok(bool(pn_desc_changed),
          "port-name descriptor entry bytes were modified at its offset")
+    auth_desc_changed = [i for i in diffs
+                         if auth_desc_off <= i < auth_desc_off + 16]
+    v.ok(bool(auth_desc_changed),
+         "auth-v2 descriptor entry bytes were modified at its offset")
     v.emit("    descriptor changed offsets: " +
            ", ".join(hex(i) for i in desc_changed))
     v.emit("    port-name descriptor changed offsets: " +
            ", ".join(hex(i) for i in pn_desc_changed))
+    v.emit("    auth-v2 descriptor changed offsets: " +
+           ", ".join(hex(i) for i in auth_desc_changed))
+
+    # Parser stock bytes and p5 patch bytes.
+    def encode_j(target):
+        return struct.pack(">I", 0x08000000 | ((target >> 2) & 0x03FFFFFF))
+
+    parser_patches = [
+        ("header guard", header_patch_off, b"\x02\x34\x10\x2b",
+         encode_j(e["nsdp_header_guard_vaddr"])),
+        ("value guard", value_patch_off, b"\x08\x01\x0d\xd7",
+         encode_j(e["nsdp_value_guard_vaddr"])),
+        ("value guard delay slot", delay_patch_off,
+         b"\x02\x34\x10\x2b", b"\x00\x00\x00\x00"),
+    ]
+    for label, off, stock_bytes, patched_bytes in parser_patches:
+        v.ok(stock_inner[off:off + 4] == stock_bytes,
+             f"stock parser {label} bytes at 0x{off:x} are "
+             f"{stock_bytes.hex()}")
+        v.ok(patched_inner[off:off + 4] == patched_bytes,
+             f"patched parser {label} bytes at 0x{off:x} are "
+             f"{patched_bytes.hex()}")
+    v.ok(e["nsdp_header_guard_vaddr"] == e["nsdp_parser_guard_vaddr"],
+         "header guard vaddr equals parser guard base vaddr")
     v.ok(patched_inner[0x49438:0x49470] == stock_inner[0x49438:0x49470]
          if len(stock_inner) >= 0x49470 else True,
          "NSDP descriptor lookup function incl. 62-entry limit unchanged")
@@ -1816,6 +2636,7 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
     # Descriptors and handlers.
     check_descriptor(v, patched_inner, e)
     check_port_name_descriptor(v, patched_inner, e)
+    check_auth_descriptor(v, patched_inner, e)
     v.ok(sha256(handler) == e["handler_sha256"],
          "handler SHA-256 matches expected handler")
     v.ok(len(handler) == e["handler_size"],
@@ -1841,16 +2662,38 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
          patched_inner[pns_handler_off:pns_handler_off +
                         len(port_name_set_handler)],
          "port-name set handler bytes match those embedded in patched inner")
+    v.ok(sha256(auth_v2_guard) == e["auth_v2_guard_sha256"],
+         "auth-v2 guard SHA-256 matches expected handler")
+    v.ok(len(auth_v2_guard) == e["auth_v2_guard_size"],
+         f"auth-v2 guard size matches expected "
+         f"{e['auth_v2_guard_size']} bytes")
+    v.ok(auth_v2_guard ==
+         patched_inner[ag_handler_off:ag_handler_off + len(auth_v2_guard)],
+         "auth-v2 guard bytes match those embedded in patched inner")
+    v.ok(sha256(nsdp_parser_guard) == e["nsdp_parser_guard_sha256"],
+         "parser guard SHA-256 matches expected handler")
+    v.ok(len(nsdp_parser_guard) == e["nsdp_parser_guard_size"],
+         f"parser guard size matches expected "
+         f"{e['nsdp_parser_guard_size']} bytes")
+    v.ok(nsdp_parser_guard ==
+         patched_inner[pg_handler_off:pg_handler_off +
+                        len(nsdp_parser_guard)],
+         "parser guard bytes match those embedded in patched inner")
     check_handler_disassembly(v, handler, e, disasm_output)
     check_port_name_handler_disassembly(
         v, port_name_handler, e, disasm_output)
     check_port_name_set_handler_disassembly(
         v, port_name_set_handler, e, disasm_output)
+    check_auth_guard_disassembly(v, auth_v2_guard, e, disasm_output)
+    check_parser_guard_disassembly(v, nsdp_parser_guard, e, disasm_output)
     if run_emulation:
         emulate_handler(v, handler, e["handler_vaddr"], e["fdb_getnext_vaddr"],
-                        e["auth_v2_handler_vaddr"])
+                        e["auth_v2_guard_vaddr"])
         emulate_port_name_handler(v, port_name_handler, e)
         emulate_port_name_set_handler(v, port_name_set_handler, e)
+        emulate_auth_guard(v, auth_v2_guard, e)
+        emulate_auth_guard_integration(v, auth_v2_guard, e, stock_inner)
+        emulate_parser_guard(v, nsdp_parser_guard, e, stock_inner)
 
     v.emit(f"\nALL {v.pass_count} CHECKS PASSED")
     v.emit(f"patched inner: {len(patched_inner)} bytes {sha256(patched_inner)}")
@@ -1860,6 +2703,10 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
            f"{sha256(port_name_handler)}")
     v.emit(f"port-name set handler: {len(port_name_set_handler)} bytes "
            f"{sha256(port_name_set_handler)}")
+    v.emit(f"auth-v2 guard: {len(auth_v2_guard)} bytes "
+           f"{sha256(auth_v2_guard)}")
+    v.emit(f"parser guard: {len(nsdp_parser_guard)} bytes "
+           f"{sha256(nsdp_parser_guard)}")
     return v
 
 
@@ -1883,6 +2730,16 @@ def main(argv: list[str] | None = None) -> int:
         "--port-name-set-handler",
         help="flat port-name set handler binary (default: "
              "build/handler/port_name_set_tlv.bin if present, otherwise "
+             "derived from patched inner)")
+    parser.add_argument(
+        "--auth-v2-guard",
+        help="flat auth-v2 guard handler binary (default: "
+             "build/handler/nsdp_auth_guard.bin if present, otherwise "
+             "derived from patched inner)")
+    parser.add_argument(
+        "--nsdp-parser-guard",
+        help="flat NSDP parser guard handler binary (default: "
+             "build/handler/nsdp_parser_guard.bin if present, otherwise "
              "derived from patched inner)")
     parser.add_argument("--disasm-output", help="optional disassembly dump path")
     parser.add_argument("--quiet", action="store_true")
@@ -1910,6 +2767,12 @@ def main(argv: list[str] | None = None) -> int:
         port_name_set_handler_path = (
             Path(args.port_name_set_handler) if args.port_name_set_handler
             else REPO_ROOT / "build" / "handler" / "port_name_set_tlv.bin")
+        auth_v2_guard_path = (
+            Path(args.auth_v2_guard) if args.auth_v2_guard
+            else REPO_ROOT / "build" / "handler" / "nsdp_auth_guard.bin")
+        nsdp_parser_guard_path = (
+            Path(args.nsdp_parser_guard) if args.nsdp_parser_guard
+            else REPO_ROOT / "build" / "handler" / "nsdp_parser_guard.bin")
         for label, p in [
             ("stock outer", stock_outer_path),
             ("stock inner", stock_inner_path),
@@ -1958,11 +2821,37 @@ def main(argv: list[str] | None = None) -> int:
             v.emit(f"note: port-name set handler file not found at "
                    f"{port_name_set_handler_path}; deriving handler bytes "
                    "from patched inner")
+        if auth_v2_guard_path.is_file():
+            auth_v2_guard = auth_v2_guard_path.read_bytes()
+        elif args.auth_v2_guard:
+            raise VerificationError(
+                f"auth-v2 guard not found: {auth_v2_guard_path}")
+        else:
+            ag_off = expected["auth_v2_guard_offset"]
+            ag_size = expected["auth_v2_guard_size"]
+            auth_v2_guard = patched_inner[ag_off:ag_off + ag_size]
+            v.emit(f"note: auth-v2 guard file not found at "
+                   f"{auth_v2_guard_path}; deriving handler bytes from "
+                   "patched inner")
+        if nsdp_parser_guard_path.is_file():
+            nsdp_parser_guard = nsdp_parser_guard_path.read_bytes()
+        elif args.nsdp_parser_guard:
+            raise VerificationError(
+                f"parser guard not found: {nsdp_parser_guard_path}")
+        else:
+            pg_off = expected["nsdp_parser_guard_offset"]
+            pg_size = expected["nsdp_parser_guard_size"]
+            nsdp_parser_guard = patched_inner[pg_off:pg_off + pg_size]
+            v.emit(f"note: parser guard file not found at "
+                   f"{nsdp_parser_guard_path}; deriving handler bytes from "
+                   "patched inner")
         verify_all(
             stock_outer, stock_inner, patched_inner, patched_outer, handler,
             expected, v=v, disasm_output=args.disasm_output,
             port_name_handler=port_name_handler,
-            port_name_set_handler=port_name_set_handler)
+            port_name_set_handler=port_name_set_handler,
+            auth_v2_guard=auth_v2_guard,
+            nsdp_parser_guard=nsdp_parser_guard)
         return 0
     except VerificationError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)

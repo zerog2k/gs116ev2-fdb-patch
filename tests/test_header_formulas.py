@@ -27,8 +27,8 @@ class HeaderFormulaTests(unittest.TestCase):
         self.assertEqual(m["model"], "GS116Ev2")
         self.assertEqual(m["product"], "JGS516PE")
         self.assertEqual(m["stock_version"], "2.6.0.50")
-        self.assertEqual(m["patched_version"], "2.6.0.50p4")
-        self.assertEqual(m["patch_serial"], 4)
+        self.assertEqual(m["patched_version"], "2.6.0.50p5")
+        self.assertEqual(m["patch_serial"], 5)
         self.assertEqual(
             m["official_url"],
             "https://www.downloads.netgear.com/files/GDC/GS116EV2/"
@@ -47,13 +47,13 @@ class HeaderFormulaTests(unittest.TestCase):
         self.assertEqual(m["inner_elite_size"], 1460732)
         self.assertEqual(
             m["patched_update_sha256"],
-            "070fa46a56df9bdcf8ac2d6956e9cc54190a768e7ba4f3bf63f14baa45658f7a")
+            "9b7f977f0e8a9cd2ed1fac7a0c7156d4187d0c4ced7c81d072c7a4c19e8f3095")
         self.assertEqual(
             m["patched_elite_sha256"],
-            "905d37011bf88a29c73eada2ddc9534a48733fd186d851759288bb8c9134eba4")
+            "d0bbfda50f15a203068f843f3f56195431cc11508a2c31d66435946a31e12056")
         self.assertEqual(
             m["handler_sha256"],
-            "517b106c066eb99a8fea455e38c32c1eeb903393fb6b754c7c7bb31040aa4638")
+            "9a80d8b91bf46905b00086a9e87ef7aa071491d4f9679e88124b857dcd6b6ea6")
         self.assertEqual(m["handler_size"], 760)
         self.assertEqual(
             m["port_name_handler_sha256"],
@@ -65,6 +65,35 @@ class HeaderFormulaTests(unittest.TestCase):
         self.assertEqual(m["port_name_set_handler_size"], 500)
         self.assertEqual(
             fwimage.mconst(m, "auth_v2_handler_vaddr"), 0xc0045764)
+        self.assertEqual(m["auth_v2_descriptor_entry"], 23)
+        self.assertEqual(
+            fwimage.mconst(m, "auth_v2_descriptor_offset"), 0xa4b90)
+        self.assertEqual(
+            fwimage.mconst(m, "auth_v2_guard_offset"), 0x165030)
+        self.assertEqual(
+            fwimage.mconst(m, "auth_v2_guard_vaddr"), 0xc0165030)
+        self.assertEqual(
+            m["auth_v2_guard_sha256"],
+            "3727d7960c7a219f9046167f0a42b380571aa93605c16517e949e0da59fecfae")
+        self.assertEqual(m["auth_v2_guard_size"], 120)
+        self.assertEqual(
+            fwimage.mconst(m, "nsdp_parser_guard_offset"), 0x1650b0)
+        self.assertEqual(
+            fwimage.mconst(m, "nsdp_parser_guard_vaddr"), 0xc01650b0)
+        self.assertEqual(
+            m["nsdp_parser_guard_sha256"],
+            "d436f1b59206a7ec8e3fdb9e65dfe125b42684b59cd8b3bcabc9fc72079523b6")
+        self.assertEqual(m["nsdp_parser_guard_size"], 72)
+        self.assertEqual(
+            fwimage.mconst(m, "nsdp_header_guard_vaddr"), 0xc01650b0)
+        self.assertEqual(
+            fwimage.mconst(m, "nsdp_value_guard_vaddr"), 0xc01650c4)
+        self.assertEqual(
+            fwimage.mconst(m, "nsdp_parse_header_patch_offset"), 0x43754)
+        self.assertEqual(
+            fwimage.mconst(m, "nsdp_parse_value_patch_offset"), 0x43848)
+        self.assertEqual(
+            fwimage.mconst(m, "nsdp_parse_value_delay_patch_offset"), 0x4384c)
         self.assertEqual(fwimage.mconst(m, "gzip_mtime"), 0x64522593)
         self.assertEqual(fwimage.mconst(m, "handler_offset"), 0x164a00)
         self.assertEqual(fwimage.mconst(m, "descriptor_offset"), 0xa4b60)

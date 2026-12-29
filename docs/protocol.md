@@ -31,14 +31,22 @@ error code `2` without touching output.
 The token is the existing NSDP auth-v2 token produced by dragoman's
 `auth_v2_token(password, switch_mac, salt)` after `read_salt()` (TLV `0x0017`).
 The firmware TLV `0x0017` getter (`0xc00454fc`) caches the expected 8-byte
-token at `0xdd01c043`; the existing firmware handler `0xc0045764` (TLV
-`0x001a`) validates it, including the failure counter and lockout timer. The
-FDB handler builds a local `u16 auth_len = 8` and calls
-`0xc0045764(a0=&auth_len, a1=request_value+2)` before using `start` (including
-`start == 0xffff`). A nonzero auth return is returned directly without calling
-`fdb_mac_getnext` or modifying the output buffer:
-- `0x0d` wrong token -> NSDP result **`0x0d00`** with blamed TLV `0x0015`
+token at `0xdd00c043`; the existing firmware handler `0xc0045764` (TLV
+`0x001a`) validates it, including the failure counter (`0xdd00c04b`) and
+lockout timer. In p5 the FDB handler builds a local `u16 auth_len = 8` and
+calls the **auth-v2 guard** at `0xc0165030`
+(`a0=&auth_len`, `a1=request_value+2`) before using `start` (including
+`start == 0xffff`). The guard requires `auth_len == 8`, rejects the
+all-zero uninitialized expected-token sentinel with `0x0d` without touching
+stock auth state, and otherwise tail-jumps to the stock `0xc0045764` handler
+with its ABI intact. A nonzero auth return is returned directly without
+calling `fdb_mac_getnext` or modifying the output buffer:
+- `0x0d` wrong token / no token published yet -> NSDP result **`0x0d00`**
+  with blamed TLV `0x0015`
 - `0x0e` lockout -> NSDP result **`0x0e00`** with blamed TLV `0x0015`
+- `5` invalid TLV `0x001a` token length (the FDB TLV itself already enforces
+  a 10-byte request, so this is mostly reachable through direct TLV `0x001a`
+  requests) -> TLV value error `0x0500`
 
 **Lockout caveat:** the firmware increments a failure counter on wrong tokens;
 three failures trigger a lockout timer. Never send an intentionally wrong token
@@ -46,6 +54,76 @@ to a live switch; wrong-token and lockout behavior are verified offline by
 Unicorn emulation and fake-responder tests. Because `start == 0xffff` is
 checked only after successful auth, unauthenticated requests cannot use the
 shortcut either.
+
+## Auth-v2 guard (p5, CVE-2020-35231-style fix)
+
+Stock V2.6.0.50 (and p2-p4) TLV `0x001a` handler `0xc0045764` zeroes an 8-byte
+local buffer, copies `lhu(request_len)` bytes from the request token pointer
+without a length bound, and compares 8 bytes against the expected token at
+`0xdd00c043` without checking whether a token has been published yet. The NSDP
+state at `0xdd00c034` is zeroed at init (`0xc0043f68`, 25 bytes) and only the
+TLV `0x0017` getter publishes the expected token (`0xc00454fc`, memcpy at
+`0xc0045714`). Therefore, after boot and before the first `0x0017` read, both
+a zero-length `0x001a` value and an 8-byte all-zero token authenticated
+successfully. Netgear's V2.6.0.48 release note is vague about security fixes,
+and stock V2.6.0.50/p4 still contained the bug; p5 adds this guard.
+
+p5 redirects descriptor entry 23 (`0x001a` at `0xc00a4b90`) set handler from
+stock `0xc0045764` to `nsdp_auth_v2_set` at `0xc0165030` (120 bytes):
+
+1. Read the request value length; require exactly 8, else return `5` (TLV
+   value error) without reading token bytes or touching stock auth state.
+2. OR-reduce the eight expected-token bytes at `0xdd00c043..0xdd00c04a`
+   using eight unaligned-safe `lbu` loads (not `lw` at `0xdd00c043`).
+3. If all eight expected bytes are zero (the uninitialized sentinel), return
+   `0x0d` without calling stock auth or incrementing the failure counter.
+4. Otherwise tail-jump (`j 0xc0045764`) with `$a0`, `$a1`, `$ra`, `$sp` intact
+   so stock token comparison, failure counter and lockout behavior remain
+   unchanged.
+
+Zero is reserved as the uninitialized sentinel; token publication remains via
+TLV `0x0017` (`0xc00454fc`). Clients must perform a `0x0017` salt read before
+the first auth-v2 operation after boot. This guard is part of p5 and applies
+wherever the stock TLV `0x001a` descriptor path is used (including p4
+`0xB000` writes through the stock write parser when it dispatches `0x001a`).
+Separate stock code paths may call `0xc0045764` directly or use other auth
+logic and are not guaranteed to pass through this guard.
+
+**What p5 does not fix (CVE scope):** p5 hardens this specific auth-v2
+uninitialized/zero-token bug (CVE-2020-35231; CVE-2020-231-style issue) and
+adds TLV length/bounds validation in the NSDP parser, but it does **not** fix
+all NSDP weaknesses. Known limitations include CVE-2020-35221 (weak auth-v2
+token derivation), CVE-2020-35229 (token reuse/replay), the stock
+unauthenticated lone DHCP-mode write, and any other stock paths that do not
+use the auth-v2 handler. NSDP is still plaintext UDP gated by Plus Utility.
+
+## TLV parser bounds guards (p5)
+
+The stock NSDP TLV parser at `0xc0043610` starts at `s1=0x20` with received
+frame length `s4`. Its initial loop check only tested `s1 < s4` at `0x43754`
+and, after advancing `s1 = s1 + len + 4` (`0x4383c..0x43844`, with `andi
+s1,v0,0xffff` masking into 16 bits), could wrap or read a partial header.
+p5 patches three 4-byte stock sites:
+
+- file `0x43754` (`0xc0043754`): `sltu v0,s1,s4` (`0234102b`) -> `j
+  0xc01650b0` (`0805942c`), the **header guard**. It computes `v0 = 1` iff
+  `s1 + 4 <= s4` (unsigned) and jumps back to the stock `beqz v0, 0x43850`
+  branch at `0xc004375c`.
+- file `0x43848` (`0xc0043848`): `j 0xc004375c` (`08010dd7`) -> `j
+  0xc01650c4` (`08059431`), the **value guard**.
+- file `0x4384c` (`0xc004384c`): delay-slot `sltu v0,s1,s4` (`0234102b`) ->
+  `nop` (`00000000`).
+
+The value guard at `0xc01650c4` receives the unmasked 32-bit sum in `$v0`
+(the stock `andi s1,v0,0xffff` at `0x43844` leaves `$v0` intact) and the
+masked 16-bit offset in `$s1`. It rejects any 16-bit wrap (`$v0 >= 0x10000`),
+then re-checks that the next TLV's 4-byte header fits (`s1 + 4 <= s4`). It
+sets `$v0=1` when valid or `$v0=0` on either failure and returns to
+`0xc004375c`, so every TLV header is bounds-checked, not only the first one
+reached through `0x43754`. The guard code is 72 bytes (`0x48`) at file offset
+`0x1650b0` / virtual `0xc01650b0`; the value guard entry is `0xc01650c4`.
+These guards cover the documented parser sites; p5 does not claim a full audit
+of every NSDP parser or handler.
 
 ## Response TLV `0x0015`
 
@@ -168,8 +246,9 @@ backend uses a seen-key/duplicate check while paging.
 - Access control combines the switch's existing **Plus Utility** NSDP gate
   with the p2 **NSDP auth-v2 token** requirement for TLV `0x0015`; p4 `0xB000`
   writes additionally rely on the stock write parser's auth-v2 TLV `0x001a`
-  preamble. NSDP itself remains plaintext UDP on the LAN (see
-  [security-and-licensing.md](security-and-licensing.md)).
+  preamble, and p5 hardens that preamble via the auth-v2 guard. NSDP itself
+  remains plaintext UDP on the LAN, and p5 does not address all NSDP CVEs
+  (see [security-and-licensing.md](security-and-licensing.md)).
 
 ## Port-name TLV `0xB000` (p3 read, p4 read/write)
 
@@ -250,9 +329,10 @@ u8  name[len-1]     0..63 printable ASCII bytes (0x20..0x7e)
 **Authentication:** the set handler does not parse auth data and no auth-v2
 token belongs inside the `0xB000` value. The stock NSDP write parser requires
 TLV `0x001a` (auth-v2) earlier in the same NSDP set request and validates it
-through `0xc0045764` before invoking descriptor set handlers; a request without
-that valid preamble is rejected by stock firmware before `port_name_tlv_set`
-runs. Reads remain unauthenticated like stock read TLVs and are gated only by
+before invoking descriptor set handlers; on p5 the TLV `0x001a` descriptor
+entry 23 routes through the auth-v2 guard at `0xc0165030` (requiring a fresh
+TLV `0x0017` salt read first), a request without that valid preamble is
+rejected by stock firmware before `port_name_tlv_set` runs. Reads remain unauthenticated like stock read TLVs and are gated only by
 the Plus Utility NSDP setting.
 
 Handler return codes map through the NSDP dispatch to the usual error results:

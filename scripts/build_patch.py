@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Build patched GS116Ev2 V2.6.0.50p4 inner and outer firmware images.
+"""Build patched GS116Ev2 V2.6.0.50p5 inner and outer firmware images.
 
 Outputs (default under build/):
   patched_elite.bin
   patched_update-<patched_version>.bin
   patched_update.bin  (copy of the versioned outer image)
 
-All three handlers (FDB get, port-name get, port-name set) are rebuilt from
-src/ via scripts/build_handler.sh.
+All five handlers (FDB get, port-name get, port-name set, auth-v2 guard,
+NSDP parser guard) are rebuilt from src/ via scripts/build_handler.sh.
 """
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ def build_patch(
     manifest: dict,
     port_name_handler: bytes | None = None,
     port_name_set_handler: bytes | None = None,
+    auth_v2_guard: bytes | None = None,
+    nsdp_parser_guard: bytes | None = None,
 ) -> dict:
     """Apply the patch to stock images and return bytes plus metadata."""
     if fwimage.sha256_bytes(stock_outer) != manifest["outer_bin_sha256"]:
@@ -42,7 +44,9 @@ def build_patch(
 
     patched_inner, inner_info = fwimage.patch_inner_image(
         stock_inner, handler, manifest, port_name_handler=port_name_handler,
-        port_name_set_handler=port_name_set_handler)
+        port_name_set_handler=port_name_set_handler,
+        auth_v2_guard=auth_v2_guard,
+        nsdp_parser_guard=nsdp_parser_guard)
     patched_outer, outer_info = fwimage.build_outer_image(
         stock_outer, patched_inner, manifest)
 
@@ -105,6 +109,12 @@ def build_patch(
         "port_name_set_handler_sha256": (
             fwimage.sha256_bytes(port_name_set_handler)
             if port_name_set_handler is not None else None),
+        "auth_v2_guard_sha256": (
+            fwimage.sha256_bytes(auth_v2_guard)
+            if auth_v2_guard is not None else None),
+        "nsdp_parser_guard_sha256": (
+            fwimage.sha256_bytes(nsdp_parser_guard)
+            if nsdp_parser_guard is not None else None),
         "inner_info": inner_info,
         "outer_info": outer_info,
     }
@@ -177,13 +187,30 @@ def main(argv: list[str] | None = None) -> int:
             "src/port_name_set_link.ld",
             "port_name_tlv_set",
         )
+        auth_v2_guard_path = out_dir / "handler" / "nsdp_auth_guard.bin"
+        auth_v2_guard = build_handler(
+            auth_v2_guard_path,
+            "src/nsdp_auth_guard.S",
+            "src/nsdp_auth_guard_link.ld",
+            "nsdp_auth_v2_set",
+        )
+        nsdp_parser_guard_path = (
+            out_dir / "handler" / "nsdp_parser_guard.bin")
+        nsdp_parser_guard = build_handler(
+            nsdp_parser_guard_path,
+            "src/nsdp_parser_guard.S",
+            "src/nsdp_parser_guard_link.ld",
+            "nsdp_parser_guard",
+        )
 
         stock_outer = stock_outer_path.read_bytes()
         stock_inner = stock_inner_path.read_bytes()
         result = build_patch(
             stock_outer, stock_inner, handler, manifest,
             port_name_handler=port_name_handler,
-            port_name_set_handler=port_name_set_handler)
+            port_name_set_handler=port_name_set_handler,
+            auth_v2_guard=auth_v2_guard,
+            nsdp_parser_guard=nsdp_parser_guard)
 
         inner_out = fwimage.write_generated_output(
             out_dir / "patched_elite.bin", result["patched_inner"])
@@ -206,6 +233,12 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"port_name_set_handler: {len(port_name_set_handler)} bytes "
             f"{result['port_name_set_handler_sha256']}")
+        print(
+            f"auth_v2_guard: {len(auth_v2_guard)} bytes "
+            f"{result['auth_v2_guard_sha256']}")
+        print(
+            f"nsdp_parser_guard: {len(nsdp_parser_guard)} bytes "
+            f"{result['nsdp_parser_guard_sha256']}")
         print(
             f"{inner_out.name}: {len(result['patched_inner'])} bytes "
             f"{result['inner_sha256']}")

@@ -76,7 +76,7 @@ requests==2.34.2
 | `python3` + venv | Build, extraction, patch-rebuild, verification, and test scripts |
 | `make`, `unzip`, `curl`, `ca-certificates` | Top-level workflows, extracting the official zip, and downloading it over verified TLS |
 | `capstone==6.0.0a11` | Disassemble the handler and verify instruction count/addresses/branch targets/ABI |
-| `unicorn==2.1.4` | Emulate the handlers with synthetic auth (`0xc0045764`), `fdb_mac_getnext`, port-count, config-read and config-write stubs to test auth-v2 ABI/errors, paging, filters, fallback, port-name get/set, and register/stack preservation |
+| `unicorn==2.1.4` | Emulate the handlers with synthetic auth guard/stock auth stubs, `fdb_mac_getnext`, port-count, config-read and config-write stubs to test auth-v2 guard lengths/sentinel/counter behavior, guard+stock-auth integration, parser guard bounds/wrap, paging, filters, fallback, port-name get/set, and register/stack preservation |
 | `keystone-engine==0.9.2` | Assemble small MIPS snippets for synthetic/emulation tests |
 | `pwntools==4.15.1` | MIPS ELF/binary helpers in tests and verification tooling |
 | `pyserial==3.5` | Optional live UART console/CLI helpers (see [live-testing.md](live-testing.md)) |
@@ -107,44 +107,50 @@ variables: `PYTHON` (default `python3`), `FIRMWARE` (local official ZIP),
 | `make help` | List available targets and variables | Usage text |
 | `make fetch` | Download the official V2.6.0.50 ZIP into `build/cache/`, verify pinned hashes against `firmware/manifest.json`, extract the stock outer image to `build/JGS516PE_GS116Ev2_V2.6.0.50.bin`; pass `FIRMWARE=/path/to.zip` to avoid network | Verified stock outer image in `build/` |
 | `make extract` | Validate the stock outer image and extract/verify the inner image | Writes `build/elite.bin` (1,460,732 bytes, pinned hash verified) |
-| `make build` | Assemble all three handlers, patch descriptor entries 20 and 21 (entry 21 read+write), append the handlers with zero gaps, rebuild inner and outer headers/gzip into `build/` | Prints handler/inner/outer sizes and hashes; writes `build/handler/fdb_tlv_get.bin`, `build/handler/port_name_tlv.bin`, `build/handler/port_name_set_tlv.bin`, `build/patched_elite.bin`, `build/patched_update-2.6.0.50p4.bin`, and a generic copy `build/patched_update.bin` |
-| `make verify` | Run offline verification of headers, HMACs, checksums, gzip round-trip, descriptor bytes, handler disassembly, and Unicorn behavior for all three handlers | Individual `PASS` checks followed by an `ALL ... CHECKS PASSED` summary (the reference verifier runs 1638 checks) |
+| `make build` | Assemble all five handlers, patch descriptor entries 20, 21, and 23 (entry 21 read+write; entry 23 auth-v2 set handler -> guard), patch parser sites `0x43754`/`0x43848`/`0x4384c`, append handlers with zero gaps, rebuild inner and outer headers/gzip into `build/` | Prints handler/inner/outer sizes and hashes; writes `build/handler/fdb_tlv_get.bin`, `build/handler/port_name_tlv.bin`, `build/handler/port_name_set_tlv.bin`, `build/handler/nsdp_auth_guard.bin`, `build/handler/nsdp_parser_guard.bin`, `build/patched_elite.bin`, `build/patched_update-2.6.0.50p5.bin`, and a generic copy `build/patched_update.bin` |
+| `make verify` | Run offline verification of headers, HMACs, checksums, gzip round-trip, descriptor bytes, parser patch bytes, handler disassembly, and Unicorn behavior for all five handlers (including guard+stock auth integration and parser guard fragments) | Individual `PASS` checks followed by an `ALL ... CHECKS PASSED` summary (the reference verifier runs 1825 checks) |
 | `make test` | Run synthetic unit tests only (no stock firmware/network required): `python3 -m unittest discover -s tests -v` | Tests pass; suitable for CI |
 | `make integration` | Run `fetch extract build verify` against the real stock V2.6.0.50 image; accepts `FIRMWARE=/path/to/official.zip` for offline input | End-to-end build/verification result |
 | `make guard` | Run `scripts/check_no_firmware.py` to fail if firmware/binary artifacts are tracked/staged | Passes with no prohibited files |
 | `make clean` | Remove generated `build/`, `cache/`, `dist/`, `out/` directories (never tracked) | Working tree clean of generated binaries |
 
-Reference outputs with the current 760-byte (`0x2f8`) auth-v2 FDB handler,
+Reference outputs with the current 760-byte (`0x2f8`) FDB handler,
 304-byte (`0x130`) port-name get handler, 500-byte (`0x1f4`) port-name set
-handler, and stock V2.6.0.50 input (hashes pinned in
-`firmware/manifest.json`):
+handler, 120-byte (`0x78`) auth-v2 guard, 72-byte (`0x48`) parser guard, and
+stock V2.6.0.50 input (hashes pinned in `firmware/manifest.json`):
 
 | Output | Size | SHA-256 |
 |---|---:|---|
-| `build/handler/fdb_tlv_get.bin` | 760 bytes (`0x2f8`) | `517b106c066eb99a8fea455e38c32c1eeb903393fb6b754c7c7bb31040aa4638` |
+| `build/handler/fdb_tlv_get.bin` | 760 bytes (`0x2f8`) | `9a80d8b91bf46905b00086a9e87ef7aa071491d4f9679e88124b857dcd6b6ea6` |
 | `build/handler/port_name_tlv.bin` | 304 bytes (`0x130`) | `7b7e535abaa1c5d89b21cb670981865f8e4abf55198c60369367674942f8e564` |
 | `build/handler/port_name_set_tlv.bin` | 500 bytes (`0x1f4`) | `77ca53a1f9fefcf25cdde495ba680af998f0d1ec8a0505943f0dbad55a292ae2` |
-| `build/patched_elite.bin` | 1,462,308 bytes (`0x165024`) | `905d37011bf88a29c73eada2ddc9534a48733fd186d851759288bb8c9134eba4` |
-| `build/patched_update-2.6.0.50p4.bin` (and `build/patched_update.bin`) | 383,747 bytes (`0x5db03`) | `070fa46a56df9bdcf8ac2d6956e9cc54190a768e7ba4f3bf63f14baa45658f7a` |
+| `build/handler/nsdp_auth_guard.bin` | 120 bytes (`0x78`) | `3727d7960c7a219f9046167f0a42b380571aa93605c16517e949e0da59fecfae` |
+| `build/handler/nsdp_parser_guard.bin` | 72 bytes (`0x48`) | `d436f1b59206a7ec8e3fdb9e65dfe125b42684b59cd8b3bcabc9fc72079523b6` |
+| `build/patched_elite.bin` | 1,462,520 bytes (`0x1650f8`) | `d0bbfda50f15a203068f843f3f56195431cc11508a2c31d66435946a31e12056` |
+| `build/patched_update-2.6.0.50p5.bin` (and `build/patched_update.bin`) | 383,839 bytes (`0x5db5f`) | `9b7f977f0e8a9cd2ed1fac7a0c7156d4187d0c4ced7c81d072c7a4c19e8f3095` |
 
-The outer image version is `2.6.0.50p4`, and fits the `0xc0000` image
+The outer image version is `2.6.0.50p5`, and fits the `0xc0000` image
 partition (`image_length <= 0xbff00`). The FDB handler (`0xc0164a00`) requires
-a 10-byte request (u16 start + 8-byte auth-v2 token) and calls firmware auth
-handler `0xc0045764`. The port-name get handler (`0xc0164d00`, 304 bytes)
-reads config item 1039 via `0xc004c8dc` and exposes one `0xB000` TLV per port.
-The port-name set handler (`0xc0164e30`, 500 bytes) validates 1..64-byte
-`[port][name]` requests, reads/writes config item 1039 via `0xc004c8dc` /
-`0xc004ca0c` (1536-byte full writes), and skips writes for unchanged records.
-NSDP `0xB000` writes require the stock auth-v2 TLV `0x001a` preamble earlier
-in the same set request.
+a 10-byte request (u16 start + 8-byte auth-v2 token) and calls the p5 auth-v2
+guard at `0xc0165030`, which tail-jumps to stock auth `0xc0045764` only after
+requiring token length 8 and a non-zero published expected token. The port-name
+get handler (`0xc0164d00`, 304 bytes) reads config item 1039 via `0xc004c8dc`
+and exposes one `0xB000` TLV per port. The port-name set handler (`0xc0164e30`,
+500 bytes) validates 1..64-byte `[port][name]` requests, reads/writes config
+item 1039 via `0xc004c8dc` / `0xc004ca0c` (1536-byte full writes), and skips
+writes for unchanged records. NSDP `0xB000` writes require the stock auth-v2
+TLV `0x001a` preamble earlier in the same set request; descriptor entry 23 now
+routes that TLV through the guard. Parser guards at `0xc01650b0`/`0xc01650c4`
+bound TLV header/value parsing via three patched stock sites (`0x43754`,
+`0x43848`, `0x4384c`). p5 was live-tested on GS116Ev2 on 2026-12-29;
+error paths remain offline-verified (see [live-testing.md](live-testing.md)).
 
 The outer build is deterministic: gzip uses raw deflate level 9, fixed header
 `1f 8b 08 08`, mtime `0x64522593`, XFL `0x00`, OS `0x03`, and filename
 `elite.bin`; inner and outer headers are recomputed from the exact payload.
 Repeated builds with the same inputs/toolchain must produce identical hashes.
-The build script verifies all five output hashes (three handlers, patched
-inner, patched outer) against `firmware/manifest.json` and fails on any
-mismatch.
+The build script verifies all output hashes (five handlers, patched inner,
+patched outer) against `firmware/manifest.json` and fails on any mismatch.
 
 ## Offline `--firmware` usage
 
@@ -198,8 +204,11 @@ defaults to `build/handler/fdb_tlv_get.bin` / `src/fdb_tlv_get.S` /
 `.objdump.txt`) next to that file. The port-name get handler is built with
 `src/port_name_tlv.S`, `src/port_name_link.ld`, and `port_name_tlv_get`; the
 port-name set handler is built with `src/port_name_set_tlv.S`,
-`src/port_name_set_link.ld`, and `port_name_tlv_set`. `scripts/build_patch.py`
-rebuilds all three handlers into `build/handler/` and accepts `--out-dir`,
+`src/port_name_set_link.ld`, and `port_name_tlv_set`; the auth-v2 guard is
+built with `src/nsdp_auth_guard.S`, `src/nsdp_auth_guard_link.ld`, and
+`nsdp_auth_v2_set`; the parser guard is built with `src/nsdp_parser_guard.S`,
+`src/nsdp_parser_guard_link.ld`, and `nsdp_parser_guard`. `scripts/build_patch.py`
+rebuilds all five handlers into `build/handler/` and accepts `--out-dir`,
 `--stock-outer`, and `--stock-inner` overrides.
 
 Script names and target wrappers are described in the repository layout; the

@@ -1,5 +1,5 @@
 /*
- * NSDP TLV 0x0015 FDB get handler for GS116Ev2/JGS516PE V2.6.0.50p2 (auth-v2). JGS516PE is expected to be firmware-identical but untested.
+ * NSDP TLV 0x0015 FDB get handler for GS116Ev2/JGS516PE V2.6.0.50p5 (auth-v2). JGS516PE is expected to be firmware-identical but untested.
  *
  * Entry ABI (called by __tlv_get_one at 0xc0042ecc):
  *   $a0 = pointer to u16 out_len (initialised to request value length)
@@ -14,12 +14,15 @@
  *
  * Authentication:
  *   Requires request length == 10.  Before using start (including start ==
- *   0xffff), builds a local u16 auth_len = 8 and calls the existing firmware
- *   TLV 0x001a auth handler at 0xc0045764 with:
+ *   0xffff), builds a local u16 auth_len = 8 and calls the p5 TLV 0x001a
+ *   auth-v2 guard at 0xc0165030 (which validates length==8 and a published
+ *   non-zero expected token, then tail-jumps to the stock firmware auth
+ *   handler at 0xc0045764) with:
  *     $a0 = &auth_len (u16, 8)
  *     $a1 = request value + 2 (8-byte token)
- *   Nonzero return (expected 0x0d / 0x0e) is returned directly without
- *   calling fdb_mac_getnext or modifying the output buffer.
+ *   Nonzero return (5 bad length, 0x0d wrong token / uninitialized sentinel,
+ *   0x0e lockout) is returned directly without calling fdb_mac_getnext or
+ *   modifying the output buffer.
  *
  * Output format:
  *   u16 BE next_start, u16 BE returned_count,
@@ -70,15 +73,16 @@ fdb_tlv_get:
     bne     $t0, $t1, invalid
     nop
 
-    /* Validate NSDP auth-v2 token via existing TLV 0x001a handler at
-     * 0xc0045764: a0=&u16 auth_len=8, a1=request token (request value + 2).
-     * Nonzero return (0x0d wrong token / 0x0e lockout) is returned directly;
+    /* Validate NSDP auth-v2 token via the p5 guard at 0xc0165030 (which
+     * tail-jumps to stock handler 0xc0045764): a0=&u16 auth_len=8,
+     * a1=request token (request value + 2).  Nonzero return (0x0d wrong
+     * token / uninitialized sentinel / 0x0e lockout) is returned directly;
      * v0 is preserved through the epilogue. */
     addiu   $t0, $zero, 8
     sh      $t0, 0x88($sp)
     addiu   $a0, $sp, 0x88
     addiu   $a1, $s1, 2
-    jal     0xc0045764
+    jal     0xc0165030
     nop
     bne     $v0, $zero, epilogue
     nop

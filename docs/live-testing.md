@@ -4,11 +4,14 @@ Related: [protocol](protocol.md) · [patching guide](patching-guide.md) ·
 [versioning](versioning.md) · [recovery](recovery.md) ·
 [security and licensing](security-and-licensing.md)
 
-The patch revisions were live-tested only on **GS116Ev2**; the p4 `0xB000`
-write path was live-tested there on 2026-12-29 (set, readback, web UI, clear
-and reboot persistence). **JGS516PE** is expected to be firmware-identical (the
-official image is `JGS516PE_GS116Ev2`) but has **not** been tested on any patch
-revision on JGS516PE hardware.
+The patch revisions were live-tested only on **GS116Ev2**. On 2026-12-29,
+the p4 `0xB000` write path was live-tested (set, readback, web UI, clear and
+reboot persistence), and the p5 auth-v2/parser hardening was live-tested:
+normal auth-v2 reads/writes still work, while empty and 8-zero-byte `0x001a`
+writes after a fresh reboot are rejected without changing the switch name.
+Error-path variants remain offline-verified. **JGS516PE** is expected to be
+firmware-identical (the official image is `JGS516PE_GS116Ev2`) but has **not**
+been tested on any patch revision on JGS516PE hardware.
 
 Live work is optional and carries bricking risk. Use only the patch image you
 built and verified locally, back up the full 4 MiB flash first
@@ -100,7 +103,7 @@ Back up the flash and verify the outer image offline before uploading:
 3. Submit a multipart form upload to
    `/config/maintenance_firmware_upgrade.htm` with **only the file part named
    `UpdateSys`** containing the generated outer image
-   (e.g. `patched_update-2.6.0.50p4.bin`). The page's JavaScript disables the
+   (e.g. `patched_update-2.6.0.50p5.bin`). The page's JavaScript disables the
    `UpdateSys_display` text/hidden helper field and the `confirmOK` field
    before submitting, and the stock handler expects only the file part; do not
    send those extra text fields.
@@ -119,7 +122,7 @@ Cookie: <session-cookie>
 Content-Type: multipart/form-data; boundary=<boundary>
 
 --<boundary>
-Content-Disposition: form-data; name="UpdateSys"; filename="patched_update-2.6.0.50p4.bin"
+Content-Disposition: form-data; name="UpdateSys"; filename="patched_update-2.6.0.50p5.bin"
 Content-Type: application/octet-stream
 
 <outer image bytes>
@@ -134,9 +137,9 @@ outer header fields, HMACs, checksum, product compatibility, and total length
 per [firmware-format.md](firmware-format.md); a rejected image never reaches
 reboot.
 
-## Verifying port-name TLV `0xB000` read (p3 and p4)
+## Verifying port-name TLV `0xB000` read (p3 and later)
 
-With the switch running the p3 or p4 patched image and Plus Utility-gated NSDP
+With the switch running the p3 or later patched image and Plus Utility-gated NSDP
 reads allowed, a bulk read requests TLV `0xB000` with no value. Each response
 TLV value is `[u8 port][description bytes]` with no NUL; an empty description
 is a 1-byte TLV containing only the port number. The descriptions are the
@@ -169,7 +172,7 @@ Expected:
 - a 63-character web description returns a 64-byte TLV value (port byte +
   63 name bytes);
 - a read value with length other than 1 returns NSDP result `0x0400` from the
-  p4 get handler with blamed TLV `0xB000`;
+  p4/p5 get handler with blamed TLV `0xB000`;
 - an invalid port (0, >16, or >port_count) returns NSDP result `0x0500`;
 - a config read failure returns `0x0200` (offline-verified; do not provoke on
   hardware);
@@ -179,7 +182,8 @@ Expected:
 
 The p4 write path was live-tested on a GS116Ev2 on 2026-12-29 following this
 procedure (active image `2.6.0.50p4` on bank A, `2.6.0.50p3` on bank B).
-Observed results:
+Those observations apply to p4; p5 keeps the same `0xB000` behavior and was
+also live-tested (see the p5 section below). Observed p4 results:
 
 - the bulk `0xB000` GET returned all 16 stock web UI port descriptions
   unchanged after flashing p4;
@@ -228,10 +232,51 @@ set helper):
    NSDP `0x0200`. Do not use invalid auth tokens for negative testing on a
    live switch.
 
+## p5 validation (live-tested on GS116Ev2, 2026-12-29)
+
+p5 adds the auth-v2 guard (`0xc0165030`, descriptor entry 23 set_handler) and
+NSDP parser bounds guards (`0xc01650b0`/`0xc01650c4`, patch sites file
+`0x43754`/`0x43848`/`0x4384c`). `make verify` reports `ALL 1825 CHECKS PASSED`
+and the p5 outer hash
+`9b7f977f0e8a9cd2ed1fac7a0c7156d4187d0c4ced7c81d072c7a4c19e8f3095`
+(383,839 bytes).
+
+Live-tested on GS116Ev2 by flashing `patched_update-2.6.0.50p5.bin` through
+the stock web upgrade (active bank B = `2.6.0.50p5`, bank A = `2.6.0.50p4`).
+Observed:
+
+- Immediately after reboot, before any TLV `0x0017` read, an `op=3` write
+  with a leading zero-length TLV `0x001a` followed by switch-name TLV `0x0003`
+  returned NSDP result `0x0500`, blamed TLV `0x001a`, and the switch name was
+  unchanged.
+- On the same fresh-boot state, an `op=3` write with 8 zero bytes in TLV
+  `0x001a` followed by the same `0x0003` write returned NSDP result `0x0d00`,
+  blamed TLV `0x001a`, and the switch name was unchanged.
+- For comparison, the same empty-`0x001a` write on the earlier p4 image
+  returned result `0x0000` and changed the switch name to a temporary value.
+  The name was restored with a normal authenticated auth-v2 write.
+- Normal auth-v2 behavior still worked on p5: a TLV `0x0017` salt read
+  published the expected token; authenticated FDB TLV `0x0015` reads and
+  dragoman `read_state()`/`read_config()` succeeded; a dragoman `push()` set
+  and then cleared a spare port description through TLV `0xB000`, both
+  confirmed by fresh readback, with `auth_blocked = False`.
+- No factory reset or other destructive management action was sent. The p5
+  guard’s parser error paths (`0x0400`/`0x0500`/`0x0200`) remain
+  offline-verified only. JGS516PE remains untested on hardware.
+
+For future validation, after a full backup flash via the stock web UI (see
+above), confirm boot/UART and web UI show `2.6.0.50p5`, confirm NSDP TLV
+`0x000d`/`0x000e` reports it, then exercise normal reads and writes as
+described in the next sections. Do not send repeated intentionally wrong
+tokens to a live switch (three stock failures trigger lockout).
+
 ## Verifying via NSDP and dragoman (p2 auth-v2 and later)
 
 With the switch running the p2 or later patched image and Plus Utility-gated
-NSDP reads allowed, read TLV `0x0015` with the dragoman NSDP client. **The
+NSDP reads allowed, read TLV `0x0015` with the dragoman NSDP client. p5 adds
+the auth-v2 guard at `0xc0165030` (length==8, non-zero published-token
+sentinel, then stock `0xc0045764`); make sure a fresh TLV `0x0017` salt read
+happens before the first auth call after boot. **The
 request value must be 10 bytes:** `u16 BE start` + the 8-byte auth-v2 token for
 the most recent TLV `0x0017` salt. Make sure the client has learned the switch
 MAC (for example by reading TLV `0x0004`) before computing the token; a client
@@ -263,7 +308,7 @@ PY
 
 For each subsequent page, call `read_salt()` again, recompute the token, and
 send `u16 BE next_start + token`; the firmware handler calls the existing auth
-handler on every request (including `start=0xffff`). Use `read_fdb_pages()`
+guard/handler path on every request (including `start=0xffff`). Use `read_fdb_pages()`
 for full paging and verify:
 
 - every page has valid length `4 + 10*count`, `count <= 6`;
@@ -297,8 +342,9 @@ PY
 On stock firmware (or if NSDP reads are disabled), no TLV `0x0015` rows arrive
 and `mac_table` stays empty; `0x0300`/"not supported" is logged once and the
 inform still succeeds. On p2 or later, auth failures appear as NSDP `0x0d00`
-(wrong token) or `0x0e00` (lockout): wrong-token behavior is verified offline
-with Unicorn/fake responders, not by sending bad tokens to a live switch. The
+(wrong/uninitialized token) or `0x0e00` (lockout): wrong-token and p5
+uninitialized-sentinel behavior are verified offline with Unicorn/fake
+responders, not by sending bad tokens to a live switch. The
 backend only queries `0x0015` on GS116Ev2; GS108 models are never probed.
 
 ## FDB semantics on a live network

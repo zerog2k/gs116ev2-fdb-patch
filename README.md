@@ -1,6 +1,6 @@
 # GS116Ev2 firmware FDB patch
 
-This repository builds a patched, stock-web-upgrade-compatible **V2.6.0.50p4**
+This repository builds a patched, stock-web-upgrade-compatible **V2.6.0.50p5**
 firmware for the Netgear **GS116Ev2** switch. It adds an authenticated NSDP
 TLV `0x0015`, which pages out the switch's raw MAC/FDB table (interface type,
 interface id, VLAN id, MAC address), and a read/write NSDP TLV `0xB000`, which
@@ -22,11 +22,13 @@ and `0xB000` as unsupported, and clients should fall back to an empty
 `mac_table` and port-number-only labels.
 
 The patch repurposes unused NSDP descriptor entry 20 (`0x0015`) for the FDB
-TLV and entry 21 (`0x0016`) for the GS110EMX-compatible port-name TLV
-`0xB000` with read+write flags (`0x03`), adds three small MIPS32 big-endian
-handlers (FDB get, port-name get, port-name set) at the end of the inner
-image, and rebuilds all inner/outer image headers so the result is accepted
-by the stock web upgrade. Stock firmware remains supported: a stock GS116Ev2
+TLV, entry 21 (`0x0016`) for the GS110EMX-compatible port-name TLV `0xB000`
+with read+write flags (`0x03`), and descriptor entry 23 (`0x001a`, the
+auth-v2 TLV) to route through a new auth-v2 guard. It adds five small MIPS32
+big-endian handlers (FDB get, port-name get, port-name set, auth-v2 guard,
+NSDP parser guard) plus parser bounds patches at fixed stock sites at the end
+of the inner image, and rebuilds all inner/outer image headers so the result is
+accepted by the stock web upgrade. Stock firmware remains supported: a stock GS116Ev2
 answers TLV `0x0015` and `0xB000` with "unsupported", and clients should fall
 back to an empty `mac_table` and port-number-only labels.
 
@@ -59,7 +61,7 @@ before touching a live switch.
 
 - Target models: Netgear GS116Ev2 (tested live) and JGS516PE (firmware-identical expected; **untested**) (product ID in image: `JGS516PE`, OEM `NETGEAR`)
 - Stock base: V2.6.0.50 (outer image metadata; inner image is stock QCA `0.0.0.0`)
-- Final custom version: **2.6.0.50p4** (10 characters; port-name TLV write path added; p1/p2/p3 history retained in docs)
+- Final custom version: **2.6.0.50p5** (10 characters; auth-v2 guard and parser bounds hardening added; p1/p2/p3/p4 history retained in docs)
 - Architecture: MIPS32 big-endian, o32 ABI, base `0xc0000000`, entry `0xc0000100`
 - New interfaces:
   - read-only NSDP TLV `0x0015`: 10-byte request
@@ -72,8 +74,22 @@ before touching a live switch.
     write path; writes require stock NSDP auth-v2 TLV `0x001a` in the same
     request and printable ASCII names (0x20..0x7e)
 - Patch locations: NSDP descriptor entry 20 (`0xc00a4b60`) with handler at
-  `0xc0164a00`, and descriptor entry 21 (`0xc00a4b70`, flags `0x03`) with get
-  handler at `0xc0164d00` and set handler at `0xc0164e30`
+  `0xc0164a00`, descriptor entry 21 (`0xc00a4b70`, flags `0x03`) with get
+  handler at `0xc0164d00` and set handler at `0xc0164e30`, and descriptor
+  entry 23 (`0xc00a4b90`) set handler redirected from stock `0xc0045764` to
+  auth-v2 guard `0xc0165030`; parser guard at `0xc01650b0` patches stock
+  parser sites `0x43754`, `0x43848`, `0x4384c`
+- **p5 security hardening:** closes the CVE-2020-35231-style auth-v2 bypass
+  where, after boot before the first TLV `0x0017` salt read, a zero-length or
+  all-zero `0x001a` token authenticated against the zeroed expected-token
+  state, and adds NSDP TLV parser header/value bounds guards. It does **not**
+  fix all NSDP weaknesses (for example CVE-2020-35221 weak token derivation,
+  CVE-2020-35229 token reuse, stock unauthenticated lone DHCP-mode writes, or
+  stock paths that bypass the auth-v2 handler). p5 was live-tested on
+  GS116Ev2 on 2026-12-29: normal auth-v2 reads and writes still work, and
+  after a fresh boot (before any `0x0017` read) both an empty and an 8-zero-byte
+  `0x001a` write were rejected with the switch name unchanged. Error paths
+  remain offline-verified; JGS516PE is untested on hardware.
 - Stock fallback: TLV `0x0015` and `0xB000` return NSDP result `0x0300`;
   clients leave `mac_table` empty and fall back to port numbers
 
@@ -108,7 +124,7 @@ make test
 ```
 
 The uploadable outer image is
-`build/patched_update-2.6.0.50p4.bin`. Before flashing, confirm that offline
+`build/patched_update-2.6.0.50p5.bin`. Before flashing, confirm that offline
 verification passes and that the image hash matches the value printed by the
 build/verification output.
 
@@ -128,7 +144,7 @@ build/verification output.
    [docs/protocol.md](docs/protocol.md).
 
 See [docs/versioning.md](docs/versioning.md) for why the custom version is
-`2.6.0.50p4` and how the outer header version is displayed.
+`2.6.0.50p5` and how the outer header version is displayed.
 
 ## Documentation
 
@@ -146,7 +162,8 @@ See [docs/versioning.md](docs/versioning.md) for why the custom version is
   backend behavior, and the `0xB000` port-name TLV.
 - [docs/versioning.md](docs/versioning.md) — where version strings are read,
   tested `2.6.0.50-patch1`/`2.6.0.50p1` history, the `p2` auth-required
-  decision, the `p3` read-only port-name revision, and the `p4` write path.
+  decision, the `p3` read-only port-name revision, the `p4` write path, and
+  the `p5` auth-v2/parser hardening revision.
 - [docs/live-testing.md](docs/live-testing.md) — UART access, read-only CLI
   commands, FDB tracing, web upload details, NSDP/dragoman verification, and
   FDB interpretation notes.

@@ -122,9 +122,13 @@ and zero byte `0xff`.
   size `0xc0000` minus the `0x100` header).
 - Outer total file length must equal `0x100 + image_length` and fit `0xc0000`.
 - Inner free space after stock end `0x1649fc`; the FDB handler is linked at
-  `0x164a00`, the port-name get handler at `0x164d00`, and the port-name set
-  handler at `0x164e30` (see [patching-guide.md](patching-guide.md)). The
-  patched inner image is `0x165024` bytes.
+  `0x164a00`, the port-name get handler at `0x164d00`, the port-name set
+  handler at `0x164e30`, the p5 auth-v2 guard at `0x165030` (after a 12-byte
+  zero gap), and the p5 parser guard at `0x1650b0` (after an 8-byte zero gap;
+  ends `0x1650f8`). The p5 patched inner image is `0x1650f8` bytes. p5 also
+  modifies fixed stock sites: descriptor entry 23 at `0xa4b90` (TLV `0x001a`
+  set handler -> `0xc0165030`) and NSDP parser bytes at `0x43754`, `0x43848`,
+  and `0x4384c` (see [patching-guide.md](patching-guide.md)).
 
 ## Gzip payload format
 

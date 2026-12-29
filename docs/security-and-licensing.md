@@ -25,7 +25,18 @@ Official download (V2.6.0.50):
 
 `scripts/fetch_firmware.py` downloads to untracked `cache/` and refuses hash
 mismatches; `--firmware /local/path` lets you build offline from a locally
-downloaded official copy while keeping the same hash checks. Generated files
+downloaded official copy while keeping the same hash checks. Current p5
+generated-output hashes (pinned in `firmware/manifest.json`): patched inner
+`elite.bin` `d0bbfda50f15a203068f843f3f56195431cc11508a2c31d66435946a31e12056`
+(1,462,520 bytes, `0x1650f8`) and patched outer
+`patched_update-2.6.0.50p5.bin`
+`9b7f977f0e8a9cd2ed1fac7a0c7156d4187d0c4ced7c81d072c7a4c19e8f3095`
+(383,839 bytes, `0x5db5f`). Handler hashes: FDB
+`9a80d8b91bf46905b00086a9e87ef7aa071491d4f9679e88124b857dcd6b6ea6`, auth-v2
+guard `3727d7960c7a219f9046167f0a42b380571aa93605c16517e949e0da59fecfae`,
+parser guard `d436f1b59206a7ec8e3fdb9e65dfe125b42684b59cd8b3bcabc9fc72079523b6`,
+port-name get `7b7e535abaa1c5d89b21cb670981865f8e4abf55198c60369367674942f8e564`,
+port-name set `77ca53a1f9fefcf25cdde495ba680af998f0d1ec8a0505943f0dbad55a292ae2`. Generated files
 stay in untracked `build/`/`cache/` and `scripts/check_no_firmware.py` guards
 against committing firmware/binaries. The repository is not affiliated with or
 endorsed by Netgear; product names and trademarks belong to their owners, and
@@ -43,8 +54,10 @@ unauthenticated like stock read TLVs (for example `0x0C00`): they are gated
 only by the Plus Utility setting and expose the same port descriptions that
 the web UI displays. p4 adds `0xB000` writes, which use the **stock NSDP write
 path**: the stock write parser requires a valid TLV `0x001a` auth-v2 preamble
-earlier in the same set request and validates it via `0xc0045764` before
-calling the new set handler; no auth data goes inside the `0xB000` value.
+earlier in the same set request and validates it before calling the new set
+handler; no auth data goes inside the `0xB000` value. On p5 descriptor entry
+23 routes TLV `0x001a` through the auth-v2 guard at `0xc0165030` before stock
+`0xc0045764`.
 The set handler itself validates port/printable-ASCII input and writes config
 item 1039 through `0xc004ca0c`, the same config write API used by the stock
 web UI, so successful writes follow stock config persistence and are subject
@@ -56,12 +69,47 @@ production switches. Neither Plus Utility nor NSDP auth-v2 is transport
 encryption; do not expose management NSDP to untrusted networks/VLANs or the
 internet, and restrict administrative access to the switch.
 
+### p5 auth-v2 hardening and CVE scope
+
+p5 (V2.6.0.50p5, live-tested on GS116Ev2 on 2026-12-29; error paths remain
+offline-verified) adds two hardening changes:
+
+1. **CVE-2020-35231-style auth-v2 guard** (`src/nsdp_auth_guard.S`, at
+   `0xc0165030`, descriptor entry 23 set_handler): stock `0xc0045764` copied
+   `lhu(request_len)` bytes into an 8-byte local buffer without a length check
+   and compared 8 bytes against the expected token at `0xdd00c043` without
+   checking whether it had been initialized/published. Because the NSDP state
+   at `0xdd00c034` is zeroed at boot and only the TLV `0x0017` getter
+   (`0xc00454fc`, memcpy at `0xc0045714`) publishes a token, a zero-length
+   `0x001a` value or eight zero bytes authenticated before the first `0x0017`
+   read. Netgear's V2.6.0.48 release note is vague and stock V2.6.0.50/p4
+   still had the bug; p5 adds the guard. The guard requires token length
+   exactly 8, treats all-zero expected state as an uninitialized sentinel and
+   returns `0x0d` without touching stock state, otherwise tail-jumps to stock
+   `0xc0045764` preserving its counter/lockout behavior and ABI.
+2. **NSDP TLV parser bounds guards** (`src/nsdp_parser_guard.S`, patch sites
+   file `0x43754`, `0x43848`, `0x4384c`): require a full 4-byte TLV header
+   within the received frame and reject 16-bit wrap of the next-offset sum
+   while preserving the stock error path.
+
+**Not fixed by p5:** p5 does **not** fix all NSDP weaknesses. Known remaining
+issues include CVE-2020-35221 (weak auth-v2 token derivation), CVE-2020-35229
+(token reuse/replay), the stock unauthenticated lone DHCP-mode write, and
+other stock paths that may not use the auth-v2 handler at all. The guard also
+does not make NSDP confidential or add replay protection; clients must still
+read TLV `0x0017` before the first auth-v2 operation after boot, use correct
+tokens, and avoid exposing NSDP to untrusted networks.
+
 **Auth lockout caveat:** the firmware increments a failure counter on wrong
 auth-v2 tokens and three failures trigger a lockout timer (`0x0e00` lockout
 result). This applies to the stock write-parser auth preamble used by p4
-`0xB000` writes as well as the p2 FDB TLV. Clients must use only the correct
-configured password/token, must not retry with a wrong token, and should skip
-further FDB or port-name write queries while `client.auth_blocked` is set.
+`0xB000` writes (routed through the p5 guard where descriptor entry 23 is
+used) as well as the p2 FDB TLV. Clients must use only the correct configured
+password/token, must not retry with a wrong token, and should skip further
+FDB or port-name write queries while `client.auth_blocked` is set. The p5
+guard's zero-sentinel `0x0d` rejections occur before stock auth and therefore
+do not increment that counter, but do not rely on that for live negative
+testing.
 Never commit passwords, salts, tokens, or session cookies; tests use synthetic
 placeholder tokens only.
 
