@@ -35,6 +35,10 @@ STOCK_AUTH_V2_FIXED_SITES = {
     0x43848: bytes.fromhex("08010dd7"),
     0x4384c: bytes.fromhex("0234102b"),
 }
+STOCK_DHCP_AUTH_BRANCH = bytes.fromhex("14620027")  # bne v1,v0,0xc0043ddc
+PATCH_DHCP_AUTH_BRANCH = bytes.fromhex("10000027")  # beq zero,zero,0xc0043ddc
+DHCP_AUTH_DELAY_SLOT = bytes.fromhex("24020006")    # addiu v0,zero,6
+DHCP_AUTH_REJECT_VADDR = 0xC0043DDC
 
 
 class VerificationError(AssertionError):
@@ -85,6 +89,7 @@ def normalize_expected(raw: dict) -> dict:
               "nsdp_parse_header_patch_offset",
               "nsdp_parse_value_patch_offset",
               "nsdp_parse_value_delay_patch_offset",
+              "nsdp_dhcp_auth_patch_offset",
               "port_name_tlv_id", "port_name_descriptor_offset",
               "port_name_handler_offset", "port_name_handler_vaddr",
               "port_name_set_handler_offset", "port_name_set_handler_vaddr",
@@ -142,6 +147,8 @@ def expected_from_manifest(manifest: dict) -> dict:
             manifest["nsdp_parse_value_patch_offset"],
         "nsdp_parse_value_delay_patch_offset":
             manifest["nsdp_parse_value_delay_patch_offset"],
+        "nsdp_dhcp_auth_patch_offset":
+            manifest["nsdp_dhcp_auth_patch_offset"],
         "port_name_tlv_id": manifest["port_name_tlv_id"],
         "port_name_descriptor_entry": manifest["port_name_descriptor_entry"],
         "port_name_descriptor_offset": manifest["port_name_descriptor_offset"],
@@ -2512,6 +2519,7 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
     header_patch_off = e["nsdp_parse_header_patch_offset"]
     value_patch_off = e["nsdp_parse_value_patch_offset"]
     delay_patch_off = e["nsdp_parse_value_delay_patch_offset"]
+    dhcp_auth_patch_off = e["nsdp_dhcp_auth_patch_offset"]
     stock_len = e["stock_inner_size"]
     v.ok(handler_off >= stock_len, "handler offset at or after stock end")
     v.ok(pn_handler_off >= handler_off + len(handler),
@@ -2569,6 +2577,7 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
         | set(range(header_patch_off, header_patch_off + 4))
         | set(range(value_patch_off, value_patch_off + 4))
         | set(range(delay_patch_off, delay_patch_off + 4))
+        | set(range(dhcp_auth_patch_off, dhcp_auth_patch_off + 4))
     )
     diffs = [i for i in range(stock_len)
              if stock_inner[i] != patched_inner[i]]
@@ -2615,6 +2624,40 @@ def verify_all(stock_outer: bytes, stock_inner: bytes, patched_inner: bytes,
              f"{patched_bytes.hex()}")
     v.ok(e["nsdp_header_guard_vaddr"] == e["nsdp_parser_guard_vaddr"],
          "header guard vaddr equals parser guard base vaddr")
+    # p6 (CVE-2020-35226): stock write-parser lone TLV 0x000b (DHCP-mode)
+    # auth bypass. The patched branch forces the lone-write path into the
+    # existing rejection path; the delay slot sets v0=6 (result 0x0600).
+    v.ok(stock_inner[
+            dhcp_auth_patch_off:dhcp_auth_patch_off + 4]
+            == STOCK_DHCP_AUTH_BRANCH,
+         f"stock write-parser lone DHCP-mode branch at "
+         f"0x{dhcp_auth_patch_off:x} is {STOCK_DHCP_AUTH_BRANCH.hex()} "
+         "(bne v1,v0,0xc0043ddc)")
+    v.ok(patched_inner[
+            dhcp_auth_patch_off:dhcp_auth_patch_off + 4]
+            == PATCH_DHCP_AUTH_BRANCH,
+         f"patched write-parser lone DHCP-mode branch at "
+         f"0x{dhcp_auth_patch_off:x} is {PATCH_DHCP_AUTH_BRANCH.hex()} "
+         "(beq zero,zero,0xc0043ddc)")
+    import capstone
+    md_dhcp = capstone.Cs(
+        capstone.CS_ARCH_MIPS,
+        capstone.CS_MODE_MIPS32 | capstone.CS_MODE_BIG_ENDIAN)
+    md_dhcp.detail = True
+    dhcp_insns = list(md_dhcp.disasm(
+        patched_inner[dhcp_auth_patch_off:dhcp_auth_patch_off + 4],
+        0xC0000000 + dhcp_auth_patch_off))
+    v.ok(len(dhcp_insns) == 1 and
+         dhcp_insns[0].bytes == PATCH_DHCP_AUTH_BRANCH and
+         dhcp_insns[0].mnemonic in ("beq", "b") and
+         dhcp_insns[0].operands[-1].imm == DHCP_AUTH_REJECT_VADDR,
+         "patched DHCP-mode branch disassembles to an unconditional branch "
+         f"to 0x{DHCP_AUTH_REJECT_VADDR:08x}")
+    v.ok(patched_inner[
+            dhcp_auth_patch_off + 4:dhcp_auth_patch_off + 8]
+            == DHCP_AUTH_DELAY_SLOT,
+         "DHCP-mode rejection delay slot remains addiu v0,zero,6 "
+         f"({DHCP_AUTH_DELAY_SLOT.hex()})")
     v.ok(patched_inner[0x49438:0x49470] == stock_inner[0x49438:0x49470]
          if len(stock_inner) >= 0x49470 else True,
          "NSDP descriptor lookup function incl. 62-entry limit unchanged")

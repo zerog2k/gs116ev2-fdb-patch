@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build patched GS116Ev2 V2.6.0.50p5 inner and outer firmware images.
+"""Build patched GS116Ev2 V2.6.0.50p6 inner and outer firmware images.
 
 Outputs (default under build/):
   patched_elite.bin

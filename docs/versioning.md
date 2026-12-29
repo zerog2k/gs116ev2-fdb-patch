@@ -1,21 +1,48 @@
-# Version strings and the `2.6.0.50p5` auth-v2/parser hardening revision
+# Version strings and the `2.6.0.50p6` lone DHCP-mode write fix revision
 
 Related: [firmware format](firmware-format.md) · [patching guide](patching-guide.md) ·
 [protocol](protocol.md) · [live testing](live-testing.md)
 
-The patched firmware uses the custom version **`2.6.0.50p5`** (patch serial
-5) for the shared Netgear **JGS516PE_GS116Ev2** image. All revisions p1-p5
-were tested on GS116Ev2; p5 was live-tested on 2026-12-29. JGS516PE is expected
-to be firmware-identical but is **untested on JGS516PE hardware**. This document
-records how version strings are read on the GS116Ev2, the live tests that
-established the 10-character `p1` format, why `p2` made the FDB TLV
-auth-required, what `p3`, `p4`, and `p5` added.
+The patched firmware uses the custom version **`2.6.0.50p6`** (patch serial
+6) for the shared Netgear **JGS516PE_GS116Ev2** image. All revisions p1-p6
+were tested on GS116Ev2; p5 and p6 were live-tested on 2026-12-29. JGS516PE is
+expected to be firmware-identical but is **untested on JGS516PE hardware**.
+This document records how version strings are read on the GS116Ev2, the live
+tests that established the 10-character `p1` format, why `p2` made the FDB TLV
+auth-required, and what `p3`, `p4`, `p5`, and `p6` added.
 
-## p5 revision (current): auth-v2 guard and NSDP parser bounds (CVE-2020-35231)
+## p6 revision (current): CVE-2020-35226 lone DHCP-mode write auth fix
+
+`p6` is a targeted one-word patch to the stock NSDP write parser around
+`0xc0043d18-0xc0043d74` / file offset `0x43d18-0x43d74`. Stock behavior was:
+
+- writes whose first TLV is `0x001a` take the authenticated auth-v2 path;
+- otherwise, when the total TLV count is `1` and the first TLV tag is `0x000b`
+  (DHCP-mode), stock dispatched the DHCP-mode set handler `0xc0044e30` without
+  authentication (CVE-2020-35226).
+
+The exact stock instruction at file/virtual `0x43d3c` / `0xc0043d3c` is
+`14620027` (`bne v1,v0,0xc0043ddc`), with delay slot `24020006` at `0x43d40`
+(`addiu v0,zero,6`). p6 replaces only that word with `10000027`
+(`beq zero,zero,0xc0043ddc`). A lone TLV `0x000b` request now falls into the
+existing unauthenticated-write rejection path; the unchanged delay slot sets
+`$v0=6`, so the rejected write returns NSDP result **`0x0600`** and leaves DHCP
+mode unchanged. Authenticated TLV `0x001a` + `0x000b` requests still use the
+earlier authenticated path. No new handler or handler change is involved, the
+inner image size is unchanged (`0x1650f8`), and p5's auth-v2 guard and parser
+bounds hardening are retained.
+
+p6 does **not** fix all remaining weaknesses (for example CVE-2020-35222
+unauthenticated NSDP reads, CVE-2020-35229 token reuse, CVE-2020-35221 weak
+token derivation, CVE-2020-35225 write-string stack overflows, and web UI
+CVEs). See **Known remaining limitations / not fixed by p6** in
+[security-and-licensing.md](security-and-licensing.md#known-remaining-limitations--not-fixed-by-p6).
+
+## p5 revision (history): auth-v2 guard and NSDP parser bounds (CVE-2020-35231)
 
 `p5` hardens the stock NSDP auth-v2 TLV `0x001a` path (CVE-2020-35231;
 CVE-2020-231-style zero/uninitialized-token issue) and adds parser bounds
-guards:
+guards (CVE-2020-35224):
 
 - `nsdp_auth_v2_set` at `0xc0165030` (file offset `0x165030`, 120 bytes) is
   installed as descriptor entry 23 (`0xc00a4b90`, `0x001a`) set_handler,
@@ -31,12 +58,12 @@ guards:
   sites `0x43754`, `0x43848`, and `0x4384c` (file offsets) to require a full
   4-byte TLV header inside the received frame for every TLV and reject 16-bit
   wrapped next-offset sums while preserving the stock error path.
-- p5 does **not** fix all NSDP weaknesses: CVE-2020-35221 (weak token
-  derivation), CVE-2020-35229 (token reuse), stock unauthenticated lone
-  DHCP-mode write, and other stock paths that may bypass the auth-v2 handler
-  remain out of scope. FDB TLV `0x0015` and port-name TLV `0xB000` behavior is
-  otherwise unchanged from p2/p4; FDB handler bytes changed only to call the
-  guard.
+- p5 did **not** fix all NSDP weaknesses: CVE-2020-35221 (weak token
+  derivation), CVE-2020-35229 (token reuse), the stock unauthenticated lone
+  DHCP-mode write (fixed later in p6), and other stock paths that may bypass
+  the auth-v2 handler remained out of scope. FDB TLV `0x0015` and port-name
+  TLV `0xB000` behavior is otherwise unchanged from p2/p4; FDB handler bytes
+  changed only to call the guard.
 
 ## p4 revision (history): port-name TLV `0xB000` write path
 
@@ -75,9 +102,10 @@ unauthenticated FDB TLV) remains on the prior branch/commit as rollback
 history. Both names are 10 characters, so `2.6.0.50p2` has the same complete
 web-UI display length as the live-tested `p1` format; the live display test
 below was performed with `p1`, and `p2` was chosen to preserve that length.
-`p3`, `p4`, and `p5` keep the same 10-character format; p3/p4 added the
-port-name TLV read/write path, and p5 adds the auth-v2/parser hardening while
-keeping TLV `0x0015`/`0xB000` behavior.
+`p3` through `p6` keep the same 10-character format; p3/p4 added the
+port-name TLV read/write path, p5 added the auth-v2/parser hardening, and p6
+adds the CVE-2020-35226 lone DHCP-mode write fix while keeping TLV
+`0x0015`/`0xB000` behavior.
 
 ## Where the displayed version comes from
 
@@ -148,24 +176,25 @@ keeps the same 10-character format.
 
 ## Decision
 
-- Use **`2.6.0.50p5`** as the current custom version for patch revision 5
-  (auth-v2 guard + NSDP parser bounds hardening plus p4 port-name read/write,
-  p2 auth-required FDB TLV `0x0015`). `2.6.0.50p4` is retained as the previous
-  port-name write revision, `2.6.0.50p3` as the read-only port-name revision,
-  `2.6.0.50p2` as the FDB-auth revision, and `2.6.0.50p1` as the earlier
-  unauthenticated FDB revision in history.
-- Use `2.6.0.50p6`, ... for later revisions; keep the suffix short so the
+- Use **`2.6.0.50p6`** as the current custom version for patch revision 6
+  (CVE-2020-35226 lone DHCP-mode write fix plus p5 auth-v2 guard/parser bounds
+  hardening, p4 port-name read/write, and p2 auth-required FDB TLV `0x0015`).
+  `2.6.0.50p5` is retained as the previous auth-v2/parser hardening revision,
+  `2.6.0.50p4` as the port-name write revision, `2.6.0.50p3` as the read-only
+  port-name revision, `2.6.0.50p2` as the FDB-auth revision, and
+  `2.6.0.50p1` as the earlier unauthenticated FDB revision in history.
+- Use `2.6.0.50p7`, ... for later revisions; keep the suffix short so the
   total stays **<= 10 characters** if the web UI must show the complete
   version. Longer strings still work in boot/NSDP but are truncated in the web
-  UI. p5 live validation on GS116Ev2 is recorded in
-  [live-testing.md](live-testing.md); validate version display and NSDP
+  UI. p5 and p6 live validation on GS116Ev2 is recorded in
+  [live-testing.md](live-testing.md). Validate version display and NSDP
   behavior after any future firmware change as described there.
 - Avoid `+` build metadata (ambiguity/query-string/JS cache-busting issues).
 - Keep the stock product id `JGS516PE`, OEM id `NETGEAR`, header length
   `0x100`, gzip filename `elite.bin`, and recompute all validation fields.
 - Pin the chosen values in `firmware/manifest.json` (`stock_version`,
   `patched_version`, optional `patch_serial`) and name generated local files
-  accordingly, e.g. `build/patched_update-2.6.0.50p5.bin`.
+  accordingly, e.g. `build/patched_update-2.6.0.50p6.bin`.
 
 ## Active-image identity
 

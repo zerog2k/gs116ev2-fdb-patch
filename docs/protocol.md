@@ -33,7 +33,7 @@ The token is the existing NSDP auth-v2 token produced by dragoman's
 The firmware TLV `0x0017` getter (`0xc00454fc`) caches the expected 8-byte
 token at `0xdd00c043`; the existing firmware handler `0xc0045764` (TLV
 `0x001a`) validates it, including the failure counter (`0xdd00c04b`) and
-lockout timer. In p5 the FDB handler builds a local `u16 auth_len = 8` and
+lockout timer. Since p5 the FDB handler builds a local `u16 auth_len = 8` and
 calls the **auth-v2 guard** at `0xc0165030`
 (`a0=&auth_len`, `a1=request_value+2`) before using `start` (including
 `start == 0xffff`). The guard requires `auth_len == 8`, rejects the
@@ -55,7 +55,7 @@ Unicorn emulation and fake-responder tests. Because `start == 0xffff` is
 checked only after successful auth, unauthenticated requests cannot use the
 shortcut either.
 
-## Auth-v2 guard (p5, CVE-2020-35231-style fix)
+## Auth-v2 guard (p5, retained in p6; CVE-2020-35231-style fix)
 
 Stock V2.6.0.50 (and p2-p4) TLV `0x001a` handler `0xc0045764` zeroes an 8-byte
 local buffer, copies `lhu(request_len)` bytes from the request token pointer
@@ -68,8 +68,9 @@ a zero-length `0x001a` value and an 8-byte all-zero token authenticated
 successfully. Netgear's V2.6.0.48 release note is vague about security fixes,
 and stock V2.6.0.50/p4 still contained the bug; p5 adds this guard.
 
-p5 redirects descriptor entry 23 (`0x001a` at `0xc00a4b90`) set handler from
-stock `0xc0045764` to `nsdp_auth_v2_set` at `0xc0165030` (120 bytes):
+p5 (and p6) redirects descriptor entry 23 (`0x001a` at `0xc00a4b90`) set
+handler from stock `0xc0045764` to `nsdp_auth_v2_set` at `0xc0165030`
+(120 bytes):
 
 1. Read the request value length; require exactly 8, else return `5` (TLV
    value error) without reading token bytes or touching stock auth state.
@@ -83,27 +84,31 @@ stock `0xc0045764` to `nsdp_auth_v2_set` at `0xc0165030` (120 bytes):
 
 Zero is reserved as the uninitialized sentinel; token publication remains via
 TLV `0x0017` (`0xc00454fc`). Clients must perform a `0x0017` salt read before
-the first auth-v2 operation after boot. This guard is part of p5 and applies
-wherever the stock TLV `0x001a` descriptor path is used (including p4
+the first auth-v2 operation after boot. This guard has been part of p5+ and
+applies wherever the stock TLV `0x001a` descriptor path is used (including p4+
 `0xB000` writes through the stock write parser when it dispatches `0x001a`).
 Separate stock code paths may call `0xc0045764` directly or use other auth
 logic and are not guaranteed to pass through this guard.
 
-**What p5 does not fix (CVE scope):** p5 hardens this specific auth-v2
+**What p5 did not fix (CVE scope):** p5 hardened this specific auth-v2
 uninitialized/zero-token bug (CVE-2020-35231; CVE-2020-231-style issue) and
-adds TLV length/bounds validation in the NSDP parser, but it does **not** fix
-all NSDP weaknesses. Known limitations include CVE-2020-35221 (weak auth-v2
-token derivation), CVE-2020-35229 (token reuse/replay), the stock
-unauthenticated lone DHCP-mode write, and any other stock paths that do not
-use the auth-v2 handler. NSDP is still plaintext UDP gated by Plus Utility.
+added TLV length/bounds validation in the NSDP parser (CVE-2020-35224), but it
+did **not** fix all NSDP weaknesses. p6 later fixes the stock unauthenticated
+lone DHCP-mode write (CVE-2020-35226, below). Still not fixed by p6:
+CVE-2020-35221 (weak auth-v2 token derivation), CVE-2020-35229 (token
+reuse/replay), CVE-2020-35222 (unauthenticated NSDP reads), CVE-2020-35225
+(oversized write-string stack overflows), and web UI CVEs; see
+**Known remaining limitations / not fixed by p6** in
+[security-and-licensing.md](security-and-licensing.md#known-remaining-limitations--not-fixed-by-p6).
+NSDP is still plaintext UDP gated by Plus Utility.
 
-## TLV parser bounds guards (p5)
+## TLV parser bounds guards (p5, retained in p6)
 
 The stock NSDP TLV parser at `0xc0043610` starts at `s1=0x20` with received
 frame length `s4`. Its initial loop check only tested `s1 < s4` at `0x43754`
 and, after advancing `s1 = s1 + len + 4` (`0x4383c..0x43844`, with `andi
 s1,v0,0xffff` masking into 16 bits), could wrap or read a partial header.
-p5 patches three 4-byte stock sites:
+p5 (and p6) patches three 4-byte stock sites:
 
 - file `0x43754` (`0xc0043754`): `sltu v0,s1,s4` (`0234102b`) -> `j
   0xc01650b0` (`0805942c`), the **header guard**. It computes `v0 = 1` iff
@@ -122,8 +127,37 @@ sets `$v0=1` when valid or `$v0=0` on either failure and returns to
 `0xc004375c`, so every TLV header is bounds-checked, not only the first one
 reached through `0x43754`. The guard code is 72 bytes (`0x48`) at file offset
 `0x1650b0` / virtual `0xc01650b0`; the value guard entry is `0xc01650c4`.
-These guards cover the documented parser sites; p5 does not claim a full audit
+These guards cover the documented parser sites; p5/p6 do not claim a full audit
 of every NSDP parser or handler.
+
+## p6 write-parser DHCP-mode auth fix (CVE-2020-35226)
+
+p6 adds one four-byte patch at file offset `0x43d3c` / virtual address
+`0xc0043d3c` in the stock NSDP set/write parser. Stock behavior in the parser
+around `0xc0043d18-0xc0043d74` was:
+
+- requests whose first TLV is `0x001a` take the authenticated auth-v2 path;
+- otherwise, if the request's total TLV count is `1` and the first TLV tag is
+  `0x000b` (DHCP-mode), stock dispatched the DHCP-mode set handler
+  `0xc0044e30` without authentication (the CVE-2020-35226 special case).
+
+The exact stock branch at `0xc0043d3c` is `14620027` (`bne v1,v0,0xc0043ddc`)
+with delay slot `24020006` at `0xc0043d40` (`addiu v0,zero,6`). p6 replaces
+only that word with `10000027` (`beq zero,zero,0xc0043ddc`). The lone `0x000b`
+request now branches unconditionally into the existing unauthenticated-write
+rejection path; the unchanged delay slot sets `$v0=6`, giving NSDP result
+**`0x0600`**. Authenticated requests with TLV `0x001a` followed by TLV `0x000b`
+continue to take the earlier authenticated path and work as before. No new
+handler or handler change is needed; after p5 no other unauthenticated NSDP
+write path is known.
+
+p6 was live-tested on GS116Ev2 on 2026-12-29 (active bank A = `2.6.0.50p6`,
+bank B = `2.6.0.50p5`): an unauthenticated lone TLV `0x000b` write using the
+current DHCP-mode value (`0x00`) returned NSDP result `0x0600` and DHCP mode
+remained `0x00`; a normal authenticated TLV `0x0015` read still worked. p5 was
+also live-tested on GS116Ev2 on 2026-12-29. For remaining weaknesses, see
+**Known remaining limitations / not fixed by p6** in
+[security-and-licensing.md](security-and-licensing.md#known-remaining-limitations--not-fixed-by-p6).
 
 ## Response TLV `0x0015`
 
@@ -246,9 +280,11 @@ backend uses a seen-key/duplicate check while paging.
 - Access control combines the switch's existing **Plus Utility** NSDP gate
   with the p2 **NSDP auth-v2 token** requirement for TLV `0x0015`; p4 `0xB000`
   writes additionally rely on the stock write parser's auth-v2 TLV `0x001a`
-  preamble, and p5 hardens that preamble via the auth-v2 guard. NSDP itself
-  remains plaintext UDP on the LAN, and p5 does not address all NSDP CVEs
-  (see [security-and-licensing.md](security-and-licensing.md)).
+  preamble, p5 hardens that preamble via the auth-v2 guard, and p6 closes the
+  parser's unauthenticated lone TLV `0x000b` write special case. NSDP itself
+  remains plaintext UDP on the LAN, and p6 does not address all NSDP CVEs
+  (see **Known remaining limitations / not fixed by p6** in
+  [security-and-licensing.md](security-and-licensing.md#known-remaining-limitations--not-fixed-by-p6)).
 
 ## Port-name TLV `0xB000` (p3 read, p4 read/write)
 
@@ -329,11 +365,13 @@ u8  name[len-1]     0..63 printable ASCII bytes (0x20..0x7e)
 **Authentication:** the set handler does not parse auth data and no auth-v2
 token belongs inside the `0xB000` value. The stock NSDP write parser requires
 TLV `0x001a` (auth-v2) earlier in the same NSDP set request and validates it
-before invoking descriptor set handlers; on p5 the TLV `0x001a` descriptor
+before invoking descriptor set handlers; since p5 the TLV `0x001a` descriptor
 entry 23 routes through the auth-v2 guard at `0xc0165030` (requiring a fresh
-TLV `0x0017` salt read first), a request without that valid preamble is
-rejected by stock firmware before `port_name_tlv_set` runs. Reads remain unauthenticated like stock read TLVs and are gated only by
-the Plus Utility NSDP setting.
+TLV `0x0017` salt read first), and p6 additionally rejects a request containing
+only TLV `0x000b` (without the `0x001a` preamble) with result `0x0600`. A
+request without that valid preamble is rejected by stock firmware before
+`port_name_tlv_set` runs. Reads remain unauthenticated like stock read TLVs
+and are gated only by the Plus Utility NSDP setting.
 
 Handler return codes map through the NSDP dispatch to the usual error results:
 `4` -> NSDP result `0x0400` (length error), `5` -> `0x0500` (value error), and

@@ -125,10 +125,14 @@ and zero byte `0xff`.
   `0x164a00`, the port-name get handler at `0x164d00`, the port-name set
   handler at `0x164e30`, the p5 auth-v2 guard at `0x165030` (after a 12-byte
   zero gap), and the p5 parser guard at `0x1650b0` (after an 8-byte zero gap;
-  ends `0x1650f8`). The p5 patched inner image is `0x1650f8` bytes. p5 also
+  ends `0x1650f8`). The p5/p6 patched inner image is `0x1650f8` bytes. p5
   modifies fixed stock sites: descriptor entry 23 at `0xa4b90` (TLV `0x001a`
   set handler -> `0xc0165030`) and NSDP parser bytes at `0x43754`, `0x43848`,
-  and `0x4384c` (see [patching-guide.md](patching-guide.md)).
+  and `0x4384c`. p6 additionally changes one four-byte stock word at `0x43d3c`
+  (`14620027` -> `10000027`, CVE-2020-35226 write-parser lone DHCP-mode
+  branch; delay slot `0x43d40` remains `24020006`) without changing the inner
+  image size (see [patching-guide.md](patching-guide.md) and
+  [protocol.md](protocol.md)).
 
 ## Gzip payload format
 

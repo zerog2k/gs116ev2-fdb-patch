@@ -30,10 +30,10 @@ address `0xc01650b0`); the stock binary is never committed.
 | NSDP TLV descriptor table | `0xc00a4a20` | `0xa4a20` | 62 × 16-byte entries; lookup limit `0x3e` |
 | NSDP descriptor lookup | `0xc0049438` | `0x49438` | scans at most 62 entries (`slti ...,0x3e`) |
 | NSDP get dispatch | `0xc0043280` | `0x43280` | checks descriptor flags/get_type |
-| NSDP TLV `0x001a` auth handler (stock) | `0xc0045764` | `0x45764` | validates 8-byte auth-v2 token (a0=&u16 len, a1=token); 0x0d wrong / 0x0e lockout; p5 calls it only via the guard |
+| NSDP TLV `0x001a` auth handler (stock) | `0xc0045764` | `0x45764` | validates 8-byte auth-v2 token (a0=&u16 len, a1=token); 0x0d wrong / 0x0e lockout; since p5 the TLV/descriptor path calls it only via the guard |
 | NSDP state / expected token / failure counter | `0xdd00c034` / `0xdd00c043` / `0xdd00c04b` | — | init zeroes 25 bytes at `0xc0043f68`; TLV `0x0017` getter `0xc00454fc` publishes expected token (memcpy at `0xc0045714`) |
-| NSDP TLV `0x0017` salt getter | `0xc00454fc` | `0x454fc` | writes expected auth-v2 token at `0xdd00c043`; p5 reserves all-zero as uninitialized sentinel |
-| NSDP TLV parser | `0xc0043610` | `0x43610` | TLV loop over `s1=0x20..s4`; p5 patches `0x43754`/`0x43848`/`0x4384c` to guard entry points |
+| NSDP TLV `0x0017` salt getter | `0xc00454fc` | `0x454fc` | writes expected auth-v2 token at `0xdd00c043`; since p5 all-zero is the uninitialized sentinel |
+| NSDP TLV parser | `0xc0043610` | `0x43610` | TLV loop over `s1=0x20..s4`; p5/p6 patch `0x43754`/`0x43848`/`0x4384c` to guard entry points |
 | `__tlv_get_one` | `0xc0042ecc` | `0x42ecc` | `get_type=0` single-value dispatch, 0x40-byte output buffer |
 | `__tlv_get_bulk` | `0xc0042fac` | `0x42fac` | `get_type=1` loops port `1..port_count`, passing a 1-byte port request to `__tlv_get_one` |
 | Port count API | `0xc0031a64` | `0x31a64` | returns cached port count (`0xdd0114ac`; 16 on GS116Ev2/JGS516PE) |
@@ -44,8 +44,8 @@ address `0xc01650b0`); the stock binary is never committed.
 | NSDP response buffer cap | `0x5c0` | — | passed at `0xc0050a04`/`0xc0050a08`, `0xc0044018`/`0xc0044044` |
 | Descriptor entry 20 | `0xc00a4b60` | `0xa4b60` | TLV `0x0015`, repurposed as read-only FDB get (`get_type=0`) |
 | Descriptor entry 21 | `0xc00a4b70` | `0xa4b70` | stock dummy `0x0016`, repurposed as read/write port-name TLV `0xB000` (`flags=0x03`, `get_type=1`) |
-| Descriptor entry 23 | `0xc00a4b90` | `0xa4b90` | stock TLV `0x001a` set-only (`flags=0x02`, set_handler `0xc0045764`); p5 changes set_handler to auth guard `0xc0165030` |
-| Patched FDB handler | `0xc0164a00` | `0x164a00` | 760 bytes (`0x2f8`), name `fdb_tlv_get`; p5 calls guard `0xc0165030` at `0xc0164a54` |
+| Descriptor entry 23 | `0xc00a4b90` | `0xa4b90` | stock TLV `0x001a` set-only (`flags=0x02`, set_handler `0xc0045764`); p5/p6 set_handler is auth guard `0xc0165030` |
+| Patched FDB handler | `0xc0164a00` | `0x164a00` | 760 bytes (`0x2f8`), name `fdb_tlv_get`; p5/p6 calls guard `0xc0165030` at `0xc0164a54` |
 | Patched port-name get handler | `0xc0164d00` | `0x164d00` | 304 bytes (`0x130`), name `port_name_tlv_get` |
 | Patched port-name set handler | `0xc0164e30` | `0x164e30` | 500 bytes (`0x1f4`), name `port_name_tlv_set` |
 | Patched auth-v2 guard | `0xc0165030` | `0x165030` | 120 bytes (`0x78`), name `nsdp_auth_v2_set` |
@@ -53,6 +53,7 @@ address `0xc01650b0`); the stock binary is never committed.
 | Parser patch site (header check) | `0xc0043754` | `0x43754` | stock `sltu v0,s1,s4` (`0234102b`) -> `j 0xc01650b0` (`0805942c`) |
 | Parser patch site (value loop) | `0xc0043848` | `0x43848` | stock `j 0xc004375c` (`08010dd7`) -> `j 0xc01650c4` (`08059431`) |
 | Parser patch site (delay slot) | `0xc004384c` | `0x4384c` | stock `sltu v0,s1,s4` (`0234102b`) -> `nop` (`00000000`) |
+| Write-parser DHCP-mode branch patch site (p6) | `0xc0043d3c` | `0x43d3c` | stock `bne v1,v0,0xc0043ddc` (`14620027`) -> `beq zero,zero,0xc0043ddc` (`10000027`); delay slot `0x43d40` `24020006` sets `v0=6` -> NSDP result `0x0600` (CVE-2020-35226; no handler change) |
 | Web port-description handler | `0xc0028f94` | `0x28f94` | stock ASP handler; reads/writes config 1000 and 1039, updates 64-byte record for port |
 | CLI dispatcher | `0xc0032820` | `0x32820` | top-level serial/web-debug CLI |
 | UART output | `0xc0013200` | `0x13200` | polls `0xb8060014`, writes bytes to `0xb8060000` |
@@ -96,7 +97,7 @@ the descriptor's get handler with the MIPS o32 ABI:
 
 The handler preserves `$s0-$s7` and `$ra`, uses a `0x90`-byte stack frame, has
 no `$gp`/GOT assumptions, and does not modify the request buffer. It calls the
-p5 auth-v2 guard at `0xc0165030` with `a0 = &u16 auth_len (8)` at `sp+0x88`
+p5/p6 auth-v2 guard at `0xc0165030` with `a0 = &u16 auth_len (8)` at `sp+0x88`
 and `a1 = request value + 2` (8-byte auth-v2 token); the guard validates the
 length and published-token sentinel, then tail-jumps to stock `0xc0045764`.
 Nonzero auth returns are propagated directly (`0x0d` -> NSDP `0x0d00` wrong or
@@ -193,10 +194,10 @@ Entry 21 at file offset `0xa4b70` / virtual `0xc00a4b70`:
 ```text
 stock:   0016 0040 0200 0000 0000 0000 0000 0000
 p3:      b000 0040 0100 0000 c016 4d00 0000 0000
-p4/p5:   b000 0040 0300 0000 c016 4d00 c016 4e30
+p4-p6:   b000 0040 0300 0000 c016 4d00 c016 4e30
 ```
 
-p4/p5 set `id=0xB000`, `f2=0x0040`, `flags=0x03` (read+write),
+p4-p6 set `id=0xB000`, `f2=0x0040`, `flags=0x03` (read+write),
 `get_type=0x01` (bulk per-port), `reserved=0`, `get_handler=0xc0164d00`, and
 `set_handler=0xc0164e30`.
 
@@ -204,10 +205,10 @@ Entry 23 at file offset `0xa4b90` / virtual `0xc00a4b90`:
 
 ```text
 stock:   001a 0008 0200 0000 0000 0000 c004 5764
-p5:      001a 0008 0200 0000 0000 0000 c016 5030
+p5/p6:   001a 0008 0200 0000 0000 0000 c016 5030
 ```
 
-p5 keeps `id=0x001a`, `f2=0x0008`, `flags=0x02` (write allowed),
+p5/p6 keep `id=0x001a`, `f2=0x0008`, `flags=0x02` (write allowed),
 `get_type=0`, `reserved=0`, `get_handler=0` and redirects only
 `set_handler` from stock `0xc0045764` to the auth-v2 guard `0xc0165030`.
 
@@ -217,8 +218,8 @@ The handler at `0xc0164a00` implements authenticated paged FDB enumeration:
 
 1. Require request length (`*(u16*)$a0`) exactly `10`; otherwise return `2`
    without writing output.
-2. Build local `u16 auth_len = 8` at `sp+0x88`, call the p5 auth-v2 guard
-   `0xc0165030` with `a0 = sp+0x88`, `a1 = request value + 2` (8-byte token).
+2. Build local `u16 auth_len = 8` at `sp+0x88`, call the p5/p6 auth-v2
+   guard `0xc0165030` with `a0 = sp+0x88`, `a1 = request value + 2` (8-byte token).
    The guard requires length 8, rejects the all-zero uninitialized expected
    token sentinel with `0x0d` without touching stock state, and otherwise
    tail-jumps to stock auth `0xc0045764`. If return nonzero (`0x0d` wrong or
@@ -265,7 +266,7 @@ duplicates). The handler is stateless and re-enumerates from interface 0 on
 every page request, so high `start` cursors cost O(entries up to `start`)
 hardware calls.
 
-### Auth-v2 guard implementation (p5)
+### Auth-v2 guard implementation (p5, retained in p6)
 
 `nsdp_auth_v2_set` (`0xc0165030`, 30 instructions / 120 bytes) is a
 tail-jumping wrapper for stock TLV `0x001a`:
@@ -286,11 +287,14 @@ no length check and compared 8 bytes without checking initialization, so
 after boot before the first `0x0017` read a zero-length or 8-byte all-zero
 token authenticated (CVE-2020-35231; CVE-2020-231-style issue). The V2.6.0.48
 release note is vague and stock V2.6.0.50/p4 still had the bug; p5 adds this
-guard. It does not fix all NSDP weaknesses (CVE-2020-35221 weak token
-derivation, CVE-2020-35229 token reuse, stock unauthenticated lone DHCP-mode
-write, stock paths that bypass the auth-v2 descriptor/handler, etc.).
+guard. p6 later fixes the stock unauthenticated lone DHCP-mode write
+(CVE-2020-35226, below); remaining weaknesses include CVE-2020-35221 weak token
+derivation, CVE-2020-35229 token reuse, CVE-2020-35222 unauthenticated reads,
+CVE-2020-35225 write-string overflows, stock paths that bypass the auth-v2
+descriptor/handler, and web UI CVEs (see
+[security-and-licensing.md](security-and-licensing.md#known-remaining-limitations--not-fixed-by-p6)).
 
-### NSDP parser bounds guard implementation (p5)
+### NSDP parser bounds guard implementation (p5, retained in p6)
 
 The stock parser `0xc0043610` walks TLVs from `s1=0x20` against received
 length `s4`; `0x43754` only compared `s1 < s4` before reading a 4-byte header,
@@ -314,6 +318,37 @@ entry points:
 The three patch sites are listed in the code map above; stock bytes are
 verified before patching and patched bytes after. The guards cover these
 documented parser sites, not a complete audit of every NSDP parser path.
+
+### Unauthenticated lone DHCP-mode write fix (p6, CVE-2020-35226)
+
+In the stock NSDP write parser around `0xc0043d18-0xc0043d74` (file offsets
+`0x43d18-0x43d74`), writes whose first TLV is `0x001a` take the authenticated
+auth-v2 path. Otherwise, when the request's total TLV count is `1` and its
+first TLV tag is `0x000b` (DHCP-mode), stock code dispatched the DHCP-mode set
+handler `0xc0044e30` without authentication. That special case is
+CVE-2020-35226.
+
+p6 replaces one 4-byte word at file offset `0x43d3c` / virtual address
+`0xc0043d3c`:
+
+- stock: `14620027` (`bne v1,v0,0xc0043ddc`), delay slot at `0x43d40`
+  `24020006` (`addiu v0,zero,6`);
+- p6: `10000027` (`beq zero,zero,0xc0043ddc`) — unconditional branch to the
+  existing unauthenticated-write rejection path at `0xc0043ddc`;
+- the unchanged delay slot sets `$v0=6`, so the resulting NSDP result is
+  **`0x0600`** and DHCP mode is unchanged;
+- authenticated requests with TLV `0x001a` followed by TLV `0x000b` still take
+  the earlier authenticated path and remain available; no new handler or
+  handler change is needed (the inner image size stays `0x1650f8`).
+
+The build verifies stock bytes before patching and patched bytes afterward,
+and the offline verifier checks both words, disassembles the patched branch to
+`0xc0043ddc`, and checks the rejection delay slot. After p5 no other
+unauthenticated NSDP write path is known. p6 was live-tested on GS116Ev2 on
+2026-12-29: an unauthenticated lone TLV `0x000b` write containing the switch's
+current DHCP mode (`0x00`) returned result `0x0600` and DHCP mode stayed
+`0x00`; a normal authenticated TLV `0x0015` read still worked. p5 was also
+live-tested on GS116Ev2 on 2026-12-29.
 
 ### Port-name get/set implementation (p4)
 
@@ -367,14 +402,16 @@ get handler, and `0xc0031a64`, `0xc004c8dc`, `0xc004ca0c` in the set handler.
   overlap the startup `.data` copy range ending at `0xc01649fc` or BSS range
   at `0xdd...`.
 - `running_image` partition is `0x200000` bytes; free space after the stock
-  inner image is `0x9b604` bytes minus the appended handlers/gaps. The p5
-  patched inner image is `0x1650f8` bytes.
+  inner image is `0x9b604` bytes minus the appended handlers/gaps. The p5/p6
+  patched inner image is `0x1650f8` bytes (p6 only changes four stock bytes,
+  so the size is unchanged).
 - `image_a` and `image_b` are each `0xc0000` bytes. The maximum accepted outer
-  payload (`image_length`) is `0xbff00`; the current p5 patched outer image is
-  `0x5db5f` bytes (383,839), leaving ample room. The loader's generic check
+  payload (`image_length`) is `0xbff00`; the current p6 patched outer image is
+  `0x5db61` bytes (383,841), leaving ample room. The loader's generic check
   allows up to `0x17ff00`, but stock web/TFTP upgrade rejects payloads above
   `0xbff00`.
-- Pinned p5 SHA-256 values: FDB handler
+- Pinned p6 SHA-256 values (p5 inner/outer hashes are retained in
+  `scripts/check_no_firmware.py` history): FDB handler
   `9a80d8b91bf46905b00086a9e87ef7aa071491d4f9679e88124b857dcd6b6ea6`, port-name
   get handler `7b7e535abaa1c5d89b21cb670981865f8e4abf55198c60369367674942f8e564`,
   port-name set handler
@@ -383,8 +420,8 @@ get handler, and `0xc0031a64`, `0xc004c8dc`, `0xc004ca0c` in the set handler.
   parser guard
   `d436f1b59206a7ec8e3fdb9e65dfe125b42684b59cd8b3bcabc9fc72079523b6`,
   patched inner
-  `d0bbfda50f15a203068f843f3f56195431cc11508a2c31d66435946a31e12056`, patched
-  outer `9b7f977f0e8a9cd2ed1fac7a0c7156d4187d0c4ced7c81d072c7a4c19e8f3095`.
+  `164a630abea516d4c59b8730df2525a58370df751d3b51ed29c2ef7a51848289`, patched
+  outer `916f720b304e25856a90e012de3b6a16534d82add93559fba03cb1f53487dd6a`.
 
 ## Extending the firmware
 
@@ -411,7 +448,7 @@ Edit `src/fdb_tlv_get.S`, `src/port_name_tlv.S`,
 `src/port_name_set_tlv.S`, `src/nsdp_auth_guard.S`, or
 `src/nsdp_parser_guard.S` (or add a new `.S`), adjust the linker script
 placement if an entry moves, update descriptor handlers/parser patch sites
-accordingly, and rebuild. `fdb_tlv_get` uses absolute `jal 0xc0165030` (p5
+accordingly, and rebuild. `fdb_tlv_get` uses absolute `jal 0xc0165030` (p5/p6
 auth guard, which tail-jumps to stock `0xc0045764`) and `jal 0xc0038c44`
 (FDB); `port_name_tlv_get` uses absolute `jal 0xc0031a64` (port count) and
 `jal 0xc004c8dc` (config read); `port_name_tlv_set` uses absolute `jal
@@ -452,7 +489,7 @@ After patching code/descriptors:
    [firmware-format.md](firmware-format.md) (filename `elite.bin`, mtime
    `0x64522593`, XFL 0, OS 3).
 3. Copy the stock outer header, set the outer version at `0x10` to the custom
-   version (`2.6.0.50p5`), keep OEM `NETGEAR` and product `JGS516PE`, and
+   version (`2.6.0.50p6`), keep OEM `NETGEAR` and product `JGS516PE`, and
    recompute outer `0x74`, `0x78`, `0xde`, `0xee`, `0xfe`.
 4. Ensure `0x100 + outer image_length == file length`, outer length
    `<= 0xc0000`, and payload length `<= 0xbff00`.
@@ -486,12 +523,15 @@ byte/flag is wrong; make a full backup first and follow
 2. **Offline verifier** (`make verify`): verifies stock/patched inner/outer
    headers, all HMAC/checksum formulas, gzip round-trip (zlib `wbits=31/47`),
    exact descriptor bytes for entries 20, 21, and 23, exact stock/patched
-   parser bytes at `0x43754`/`0x43848`/`0x4384c`, all five handler placements
-   (including zero gaps) and sizes, and disassembly invariants. The reference
-   verifier performs 1825 checks and ends with `ALL ... CHECKS PASSED`.
+   parser bytes at `0x43754`/`0x43848`/`0x4384c`, exact stock/patched write
+   parser branch bytes at `0x43d3c` (`14620027` -> `10000027`) plus the
+   `0x43d40` rejection delay slot, the patched branch disassembly to
+   `0xc0043ddc`, all five handler placements (including zero gaps) and sizes,
+   and disassembly invariants. The reference verifier performs 1829 checks and
+   ends with `ALL ... CHECKS PASSED`.
 3. **Disassembly checks**: capstone disassembles all 760 FDB handler bytes
    (190 MIPS32 BE instructions), checks exactly two calls in order (`jal
-   0xc0165030` p5 auth guard at `0xc0164a54`, `jal 0xc0038c44` FDB at
+   0xc0165030` p5/p6 auth guard at `0xc0164a54`, `jal 0xc0038c44` FDB at
    `0xc0164b30`), all 22 branch targets stay inside the handler, no
    `$gp`/`jalr`/`syscall`/`break`, frame size/register save/restore, output
    bounds `<= 0x3f`, length==10 validation, and auth ABI (`auth_len=8` at
@@ -540,7 +580,7 @@ byte/flag is wrong; make a full backup first and follow
    invalid name bytes 0x1f/0x7f/0xff (return 5), accepted space and `~`,
    config read failure (return 2, no write), config write failure (return 2,
    write called), 1536-byte writes, and unchanged out_len/output/registers/
-   stack. The p5 auth guard emulator executes the actual wrapper bytes with
+   stack. The p5/p6 auth guard emulator executes the actual wrapper bytes with
    only stock auth stubbed, covering lengths 0/7/8/9/0xffff (early rejects
    with an unmapped token pointer), zero expected state -> `0x0d` with no
    stock call/state change, each sole nonzero expected byte forwarding,
@@ -561,15 +601,20 @@ byte/flag is wrong; make a full backup first and follow
    stock web upgrade: normal auth-v2 FDB/`0xB000` reads and `0xB000` set/clear
    writes worked, and after a fresh reboot (before any `0x0017` read) empty and
    8-zero-byte `0x001a` writes were rejected with the switch name unchanged.
-   Error paths remain offline-verified. For future validation, after a full
-   backup flash via the stock web UI, check boot/UART messages and version
-   display, read TLV `0x0017` before the first auth-v2 operation, send
-   read-only NSDP TLV `0x0015` pages, compare with `port N fdb count` on UART,
-   and integrate with dragoman's backend. Send a bulk TLV `0xB000` read and
-   compare each `[port][description]` TLV with the stock web UI "Port
-   Description" column (including empty descriptions). For write validation
-   use the stock NSDP set path with the required auth-v2 TLV `0x001a`
-   preamble: set, read back in both NSDP and the web UI, clear, and reboot to
-   confirm persistence (see [live-testing.md](live-testing.md)). Never send CLI
-   write commands during validation; see [live-testing.md](live-testing.md) and
+   p6 was live-tested on GS116Ev2 on 2026-12-29 (active bank A =
+   `2.6.0.50p6`, bank B = `2.6.0.50p5`): an unauthenticated lone TLV `0x000b`
+   write with the current DHCP mode (`0x00`) returned NSDP result `0x0600` and
+   DHCP mode remained `0x00`; a normal authenticated TLV `0x0015` read
+   succeeded. Error paths remain offline-verified. For future validation, after
+   a full backup flash via the
+   stock web UI, check boot/UART messages and version display, read TLV
+   `0x0017` before the first auth-v2 operation, send read-only NSDP TLV
+   `0x0015` pages, compare with `port N fdb count` on UART, and integrate with
+   dragoman's backend. Send a bulk TLV `0xB000` read and compare each
+   `[port][description]` TLV with the stock web UI "Port Description" column
+   (including empty descriptions). For write validation use the stock NSDP
+   set path with the required auth-v2 TLV `0x001a` preamble: set, read back in
+   both NSDP and the web UI, clear, and reboot to confirm persistence (see
+   [live-testing.md](live-testing.md)). Never send CLI write commands during
+   validation; see [live-testing.md](live-testing.md) and
    [protocol.md](protocol.md).

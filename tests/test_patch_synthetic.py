@@ -143,6 +143,7 @@ class PatchSyntheticTests(unittest.TestCase):
             ("nsdp_parse_header_patch_offset", "0805942c"),
             ("nsdp_parse_value_patch_offset", "08059431"),
             ("nsdp_parse_value_delay_patch_offset", "00000000"),
+            ("nsdp_dhcp_auth_patch_offset", "10000027"),
         ):
             off = fwimage.mconst(self.manifest, key)
             self.assertEqual(
@@ -210,7 +211,7 @@ class PatchSyntheticTests(unittest.TestCase):
             w["patched_outer"], "patched outer",
             max_payload_len=fwimage.mconst(
                 self.manifest, "max_outer_image_length"))
-        self.assertEqual(outer_info["fields"]["version"], "2.6.0.50p5")
+        self.assertEqual(outer_info["fields"]["version"], "2.6.0.50p6")
         meta = fwimage.parse_gzip_header(w["patched_outer"][0x100:])
         self.assertEqual(meta["mtime"], 0x64522593)
         self.assertEqual(meta["filename"], b"elite.bin")
@@ -223,7 +224,8 @@ class PatchSyntheticTests(unittest.TestCase):
             | set(range(auth_desc_off, auth_desc_off + 16)))
         for key in ("nsdp_parse_header_patch_offset",
                     "nsdp_parse_value_patch_offset",
-                    "nsdp_parse_value_delay_patch_offset"):
+                    "nsdp_parse_value_delay_patch_offset",
+                    "nsdp_dhcp_auth_patch_offset"):
             off = fwimage.mconst(self.manifest, key)
             allowed_inner |= set(range(off, off + 4))
         diffs = [i for i in range(stock_len)
@@ -256,7 +258,7 @@ class PatchSyntheticTests(unittest.TestCase):
         self.assertEqual(
             (out_dir / "patched_elite.bin").read_bytes(), w["patched_inner"])
         self.assertEqual(
-            (out_dir / "patched_update-2.6.0.50p5.bin").read_bytes(),
+            (out_dir / "patched_update-2.6.0.50p6.bin").read_bytes(),
             w["patched_outer"])
         self.assertEqual(
             (out_dir / "patched_update.bin").read_bytes(), w["patched_outer"])
@@ -405,7 +407,7 @@ class PatchSyntheticTests(unittest.TestCase):
         # Tampered outer version with recomputed header and updated expected
         # outer hash: still rejected by version check.
         bad_outer = bytearray(w["patched_outer"])
-        bad_outer[0x10:0x30] = b"2.6.0.50p6".ljust(0x20, b"\x00")
+        bad_outer[0x10:0x30] = b"2.6.0.50p7".ljust(0x20, b"\x00")
         fwimage.update_image_header(
             bad_outer,
             max_payload_len=fwimage.mconst(
@@ -481,6 +483,26 @@ class PatchSyntheticTests(unittest.TestCase):
                 auth_v2_guard=w["auth_v2_guard"],
                 nsdp_parser_guard=w["nsdp_parser_guard"])
 
+        # Tampered p6 DHCP-mode branch patch site with recomputed header.
+        dhcp_patch_off = fwimage.mconst(
+            self.manifest, "nsdp_dhcp_auth_patch_offset")
+        bad_dhcp_inner = bytearray(w["patched_inner"])
+        bad_dhcp_inner[dhcp_patch_off] ^= 1
+        fwimage.update_image_header(bad_dhcp_inner)
+        exp_dhcp = copy.deepcopy(exp)
+        exp_dhcp["patched_inner_sha256"] = fwimage.sha256_bytes(
+            bytes(bad_dhcp_inner))
+        with self.assertRaises(verify_patch.VerificationError):
+            verify_patch.verify_all(
+                w["stock_outer"], w["stock_inner"],
+                bytes(bad_dhcp_inner), w["patched_outer"],
+                w["handler"], exp_dhcp,
+                v=verify_patch.Verifier(verbose=False), run_emulation=False,
+                port_name_handler=w["port_name_handler"],
+                port_name_set_handler=w["port_name_set_handler"],
+                auth_v2_guard=w["auth_v2_guard"],
+                nsdp_parser_guard=w["nsdp_parser_guard"])
+
         # Tampered port-name descriptor (flags changed) with recomputed
         # header.
         pn_desc_off = fwimage.mconst(
@@ -511,7 +533,7 @@ class PatchSyntheticTests(unittest.TestCase):
         (paths / "stock_inner.bin").write_bytes(w["stock_inner"])
         (paths / "patched_inner.bin").write_bytes(w["patched_inner"])
         bad_outer = bytearray(w["patched_outer"])
-        bad_outer[0x10:0x30] = b"2.6.0.50p6".ljust(0x20, b"\x00")
+        bad_outer[0x10:0x30] = b"2.6.0.50p7".ljust(0x20, b"\x00")
         fwimage.update_image_header(
             bad_outer,
             max_payload_len=fwimage.mconst(

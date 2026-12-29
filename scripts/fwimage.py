@@ -27,6 +27,9 @@ STOCK_DESC23 = bytes.fromhex("001a00080200000000000000c0045764")
 STOCK_PARSER_HEADER = bytes.fromhex("0234102b")       # sltu v0,s1,s4
 STOCK_PARSER_VALUE_JUMP = bytes.fromhex("08010dd7")   # j 0xc004375c
 STOCK_PARSER_VALUE_DELAY = bytes.fromhex("0234102b")  # sltu v0,s1,s4
+STOCK_DHCP_AUTH_BRANCH = bytes.fromhex("14620027")    # bne v1,v0,0xc0043ddc
+PATCH_DHCP_AUTH_BRANCH = bytes.fromhex("10000027")    # beq zero,zero,0xc0043ddc
+STOCK_DHCP_AUTH_DELAY = bytes.fromhex("24020006")     # addiu v0,zero,6
 NOP = b"\x00\x00\x00\x00"
 
 
@@ -61,6 +64,7 @@ def load_manifest(path: str | Path | None = None) -> dict[str, Any]:
         "nsdp_parse_header_patch_offset",
         "nsdp_parse_value_patch_offset",
         "nsdp_parse_value_delay_patch_offset",
+        "nsdp_dhcp_auth_patch_offset",
         "port_name_tlv_id", "port_name_descriptor_entry",
         "port_name_descriptor_offset", "port_name_handler_sha256",
         "port_name_handler_size", "port_name_handler_offset",
@@ -336,6 +340,8 @@ def allowed_inner_diff_offsets(manifest: dict[str, Any]) -> set[int]:
     header_patch_off = mconst(manifest, "nsdp_parse_header_patch_offset")
     value_patch_off = mconst(manifest, "nsdp_parse_value_patch_offset")
     delay_patch_off = mconst(manifest, "nsdp_parse_value_delay_patch_offset")
+    dhcp_auth_patch_off = mconst(
+        manifest, "nsdp_dhcp_auth_patch_offset")
     return (
         set(range(0x74, 0x79))       # image_length + image_checksum
         | set(range(0xDE, 0x100))    # both HMACs + header checksum + pad
@@ -345,6 +351,7 @@ def allowed_inner_diff_offsets(manifest: dict[str, Any]) -> set[int]:
         | set(range(header_patch_off, header_patch_off + 4))
         | set(range(value_patch_off, value_patch_off + 4))
         | set(range(delay_patch_off, delay_patch_off + 4))
+        | set(range(dhcp_auth_patch_off, dhcp_auth_patch_off + 4))
     )
 
 
@@ -381,6 +388,8 @@ def patch_inner_image(
     header_patch_off = mconst(manifest, "nsdp_parse_header_patch_offset")
     value_patch_off = mconst(manifest, "nsdp_parse_value_patch_offset")
     delay_patch_off = mconst(manifest, "nsdp_parse_value_delay_patch_offset")
+    dhcp_auth_patch_off = mconst(
+        manifest, "nsdp_dhcp_auth_patch_offset")
     header_guard_vaddr = mconst(manifest, "nsdp_header_guard_vaddr")
     value_guard_vaddr = mconst(manifest, "nsdp_value_guard_vaddr")
     parser_guard_vaddr = mconst(manifest, "nsdp_parser_guard_vaddr")
@@ -445,6 +454,26 @@ def patch_inner_image(
         inner[off:off + 4] = patched_bytes
         if bytes(inner[off:off + 4]) != patched_bytes:
             raise FirmwareError(f"failed to patch parser {label} at 0x{off:x}")
+
+    # CVE-2020-35226: force the stock write parser's lone unauthenticated TLV
+    # 0x000b (DHCP-mode) branch to the existing rejection path. The delay slot
+    # at +4 sets v0=6, so the lone write returns result 0x0600; authenticated
+    # TLV 0x001a + 0x000b requests still take the earlier authenticated path.
+    actual = bytes(inner[
+        dhcp_auth_patch_off:dhcp_auth_patch_off + 4])
+    if actual != STOCK_DHCP_AUTH_BRANCH:
+        raise FirmwareError(
+            f"unexpected stock DHCP-mode auth branch bytes at "
+            f"0x{dhcp_auth_patch_off:x}: {actual.hex()} != "
+            f"{STOCK_DHCP_AUTH_BRANCH.hex()}")
+    inner[dhcp_auth_patch_off:dhcp_auth_patch_off + 4] = (
+        PATCH_DHCP_AUTH_BRANCH)
+    if bytes(inner[
+            dhcp_auth_patch_off:dhcp_auth_patch_off + 4]
+            ) != PATCH_DHCP_AUTH_BRANCH:
+        raise FirmwareError(
+            "failed to patch DHCP-mode auth branch at "
+            f"0x{dhcp_auth_patch_off:x}")
 
     new_desc = new_descriptor(
         mconst(manifest, "tlv_id"),
@@ -547,6 +576,12 @@ def patch_inner_image(
         if inner_bytes[off:off + 4] != patched_bytes:
             raise FirmwareError(
                 f"parser {label} patch bytes not present at 0x{off:x}")
+    if (inner_bytes[
+            dhcp_auth_patch_off:dhcp_auth_patch_off + 4]
+            != PATCH_DHCP_AUTH_BRANCH):
+        raise FirmwareError(
+            "DHCP-mode auth branch patch bytes not present at "
+            f"0x{dhcp_auth_patch_off:x}")
     verify_image_header(inner_bytes, "patched inner")
     return inner_bytes, {
         "handler_size": len(handler),
@@ -562,6 +597,10 @@ def patch_inner_image(
         "parser_patches": {
             label: {"offset": off, "bytes": patched_bytes.hex()}
             for label, off, _, patched_bytes in parser_patches
+        },
+        "nsdp_dhcp_auth_patch": {
+            "offset": dhcp_auth_patch_off,
+            "bytes": PATCH_DHCP_AUTH_BRANCH.hex(),
         },
     }
 

@@ -1,6 +1,6 @@
 # GS116Ev2 firmware FDB patch
 
-This repository builds a patched, stock-web-upgrade-compatible **V2.6.0.50p5**
+This repository builds a patched, stock-web-upgrade-compatible **V2.6.0.50p6**
 firmware for the Netgear **GS116Ev2** switch. It adds an authenticated NSDP
 TLV `0x0015`, which pages out the switch's raw MAC/FDB table (interface type,
 interface id, VLAN id, MAC address), and a read/write NSDP TLV `0xB000`, which
@@ -61,7 +61,7 @@ before touching a live switch.
 
 - Target models: Netgear GS116Ev2 (tested live) and JGS516PE (firmware-identical expected; **untested**) (product ID in image: `JGS516PE`, OEM `NETGEAR`)
 - Stock base: V2.6.0.50 (outer image metadata; inner image is stock QCA `0.0.0.0`)
-- Final custom version: **2.6.0.50p5** (10 characters; auth-v2 guard and parser bounds hardening added; p1/p2/p3/p4 history retained in docs)
+- Final custom version: **2.6.0.50p6** (10 characters; fixes the stock write-parser unauthenticated lone DHCP-mode write CVE-2020-35226; p5 auth-v2 guard/parser bounds hardening is retained; p1-p5 history retained in docs)
 - Architecture: MIPS32 big-endian, o32 ABI, base `0xc0000000`, entry `0xc0000100`
 - New interfaces:
   - read-only NSDP TLV `0x0015`: 10-byte request
@@ -78,20 +78,81 @@ before touching a live switch.
   handler at `0xc0164d00` and set handler at `0xc0164e30`, and descriptor
   entry 23 (`0xc00a4b90`) set handler redirected from stock `0xc0045764` to
   auth-v2 guard `0xc0165030`; parser guard at `0xc01650b0` patches stock
-  parser sites `0x43754`, `0x43848`, `0x4384c`
-- **p5 security hardening:** closes the CVE-2020-35231-style auth-v2 bypass
-  where, after boot before the first TLV `0x0017` salt read, a zero-length or
-  all-zero `0x001a` token authenticated against the zeroed expected-token
-  state, and adds NSDP TLV parser header/value bounds guards. It does **not**
-  fix all NSDP weaknesses (for example CVE-2020-35221 weak token derivation,
-  CVE-2020-35229 token reuse, stock unauthenticated lone DHCP-mode writes, or
-  stock paths that bypass the auth-v2 handler). p5 was live-tested on
-  GS116Ev2 on 2026-12-29: normal auth-v2 reads and writes still work, and
-  after a fresh boot (before any `0x0017` read) both an empty and an 8-zero-byte
-  `0x001a` write were rejected with the switch name unchanged. Error paths
-  remain offline-verified; JGS516PE is untested on hardware.
+  parser sites `0x43754`, `0x43848`, `0x4384c`; p6 patches stock NSDP write
+  parser branch site `0x43d3c` (`14620027` -> `10000027`)
+- **p6 security hardening (CVE-2020-35226):** stock write parser around
+  `0xc0043d18-0xc0043d74` used the authenticated path for writes starting with
+  TLV `0x001a`, but otherwise treated a request whose total TLV count was `1`
+  and first TLV tag `0x000b` as a lone DHCP-mode write and dispatched stock
+  handler `0xc0044e30` without auth. p6 replaces the four-byte branch at file
+  offset `0x43d3c` / virtual `0xc0043d3c` (`14620027`, `bne v1,v0,0xc0043ddc`)
+  with `10000027` (`beq zero,zero,0xc0043ddc`). The lone `0x000b` request now
+  falls into the existing unauthenticated-write rejection path while the delay
+  slot at `0x43d40` (`24020006`, `addiu v0,zero,6`) makes it return result
+  `0x0600`; authenticated TLV `0x001a` + `0x000b` writes still take the earlier
+  authenticated path. No new handler or handler change is needed in p6.
+- **p5 security hardening (history, retained in p6):** closed the
+  CVE-2020-35231-style auth-v2 bypass where, after boot before the first TLV
+  `0x0017` salt read, a zero-length or all-zero `0x001a` token authenticated
+  against the zeroed expected-token state, and added NSDP TLV parser
+  header/value bounds guards (CVE-2020-35224). p5 was live-tested on GS116Ev2 on
+  2026-12-29: normal auth-v2 reads and writes still work, and after a fresh
+  boot (before any `0x0017` read) both an empty and an 8-zero-byte `0x001a`
+  write were rejected with the switch name unchanged. Error paths remain
+  offline-verified; JGS516PE is untested on hardware.
+- **Live validation status:** p5 active-bank/auth-v2 and parser-hardening tests
+  were live-tested on GS116Ev2 on 2026-12-29; p6 was live-tested on GS116Ev2 on
+  the same date. A lone unauthenticated TLV `0x000b` write carrying the
+  switch's current DHCP mode (`0x00`) returned NSDP result **`0x0600`** and the
+  DHCP mode remained `0x00`; a normal authenticated TLV `0x0015` page read
+  still succeeded. JGS516PE remains untested on hardware.
 - Stock fallback: TLV `0x0015` and `0xB000` return NSDP result `0x0300`;
   clients leave `mac_table` empty and fall back to port numbers
+
+## Known remaining limitations / not fixed by p6
+
+p6 is a targeted fix for CVE-2020-35226, not a complete NSDP or web-UI security
+overhaul. Plus Utility-gated NSDP is still **plaintext UDP** and should be
+blocked from untrusted L2 hosts/VLANs and the internet; restrict management
+access to the switch. Known remaining weaknesses:
+
+- **CVE-2020-35222 — unauthenticated NSDP configuration reads** (NCC CVSS 6.5
+  Medium; **not fixed**, architectural). Stock read TLVs and the p3-p6
+  `0xB000` reads are unauthenticated like stock reads; requiring auth would
+  break dragoman and stock unauthenticated reads. Mitigation: restrict NSDP
+  management to a trusted management network/VLAN and block it from untrusted
+  L2 hosts.
+- **CVE-2020-35229 — auth token reuse** (NCC CVSS 7.5 High; **not fixed**).
+  p5 hardens token validation but does not invalidate the expected token after
+  use, so a captured token can be replayed until the salt/token changes. A
+  partial firmware fix is possible, but the token derivation is linear in the
+  salt; full replay resistance needs protocol/client changes. Mitigation:
+  restrict NSDP to trusted L2 segments, avoid capturing tokens, and re-read
+  TLV `0x0017` to publish a fresh salt.
+- **CVE-2020-35221 — weak XOR-fold auth-v2 token derivation** (NCC CVSS 7.5
+  High; NVD 8.8 High; **not fixed**). The stock derivation XOR-folds
+  salt/MAC/password-derived material into 8 bytes; fixing it requires a
+  protocol and client change. Mitigation: strong admin password, trusted
+  management network.
+- **CVE-2020-35225 — oversized write-string stack overflows** in TLV `0x0003`,
+  `0x0005`, and additionally `0x0009` and `0x000a` (NCC CVSS 6.4 Medium; NVD
+  6.8 Medium; **not fixed**). After p5/p6, authenticated write paths still
+  require a valid or captured auth-v2 token (or an unauthenticated write path
+  that remains); length-clamping wrappers could be added in future firmware
+  patches. Mitigation: do not expose NSDP, use unique credentials, do not send
+  malformed write TLVs; restrict management network.
+- **Web UI CVEs — outside NSDP, unaffected by p5/p6:** CVE-2020-35223 (CSRF),
+  CVE-2020-35228 (stored XSS), CVE-2020-35227 (IP source overflow), and
+  CVE-2020-35230 (integer overflows). Mitigation: restrict web UI access to
+  trusted administrators/networks, require admin/session/user interaction, and
+  do not browse untrusted links while logged in.
+- **Already fixed before/at p6:** CVE-2020-35231 (auth-v2 zero/uninitialized
+  token bypass) and CVE-2020-35224 (NSDP parser bounds issues) in p5;
+  CVE-2020-26919 in stock V2.6.0.43; CVE-2020-35220, CVE-2020-35232, and
+  CVE-2020-35233 in stock V2.6.0.48.
+
+See [docs/security-and-licensing.md](docs/security-and-licensing.md) for the
+full severity/status discussion and mitigations.
 
 ## Quick start
 
@@ -124,7 +185,7 @@ make test
 ```
 
 The uploadable outer image is
-`build/patched_update-2.6.0.50p5.bin`. Before flashing, confirm that offline
+`build/patched_update-2.6.0.50p6.bin`. Before flashing, confirm that offline
 verification passes and that the image hash matches the value printed by the
 build/verification output.
 
@@ -144,7 +205,7 @@ build/verification output.
    [docs/protocol.md](docs/protocol.md).
 
 See [docs/versioning.md](docs/versioning.md) for why the custom version is
-`2.6.0.50p5` and how the outer header version is displayed.
+`2.6.0.50p6` and how the outer header version is displayed.
 
 ## Documentation
 
@@ -162,8 +223,9 @@ See [docs/versioning.md](docs/versioning.md) for why the custom version is
   backend behavior, and the `0xB000` port-name TLV.
 - [docs/versioning.md](docs/versioning.md) — where version strings are read,
   tested `2.6.0.50-patch1`/`2.6.0.50p1` history, the `p2` auth-required
-  decision, the `p3` read-only port-name revision, the `p4` write path, and
-  the `p5` auth-v2/parser hardening revision.
+  decision, the `p3` read-only port-name revision, the `p4` write path, the
+  `p5` auth-v2/parser hardening revision (history), and the `p6`
+  CVE-2020-35226 lone DHCP-mode write fix.
 - [docs/live-testing.md](docs/live-testing.md) — UART access, read-only CLI
   commands, FDB tracing, web upload details, NSDP/dragoman verification, and
   FDB interpretation notes.

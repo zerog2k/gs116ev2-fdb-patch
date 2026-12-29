@@ -128,9 +128,12 @@ def make_synthetic_stock(manifest: dict) -> tuple[bytes, bytes]:
         ("nsdp_parse_value_patch_offset", fwimage.STOCK_PARSER_VALUE_JUMP),
         ("nsdp_parse_value_delay_patch_offset",
          fwimage.STOCK_PARSER_VALUE_DELAY),
+        ("nsdp_dhcp_auth_patch_offset", fwimage.STOCK_DHCP_AUTH_BRANCH),
     ):
         off = fwimage.mconst(manifest, key)
         inner[off:off + 4] = stock_bytes
+    dhcp_off = fwimage.mconst(manifest, "nsdp_dhcp_auth_patch_offset")
+    inner[dhcp_off + 4:dhcp_off + 8] = fwimage.STOCK_DHCP_AUTH_DELAY
     fwimage.update_image_header(inner)
     stock_inner = bytes(inner)
     fwimage.verify_image_header(stock_inner, "synthetic stock inner")
