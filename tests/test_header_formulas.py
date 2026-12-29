@@ -27,8 +27,8 @@ class HeaderFormulaTests(unittest.TestCase):
         self.assertEqual(m["model"], "GS116Ev2")
         self.assertEqual(m["product"], "JGS516PE")
         self.assertEqual(m["stock_version"], "2.6.0.50")
-        self.assertEqual(m["patched_version"], "2.6.0.50p2")
-        self.assertEqual(m["patch_serial"], 2)
+        self.assertEqual(m["patched_version"], "2.6.0.50p4")
+        self.assertEqual(m["patch_serial"], 4)
         self.assertEqual(
             m["official_url"],
             "https://www.downloads.netgear.com/files/GDC/GS116EV2/"
@@ -47,19 +47,45 @@ class HeaderFormulaTests(unittest.TestCase):
         self.assertEqual(m["inner_elite_size"], 1460732)
         self.assertEqual(
             m["patched_update_sha256"],
-            "be80aedaeff5964c0726b2947c8d28de6343ef8b461476771c52115eae975137")
+            "070fa46a56df9bdcf8ac2d6956e9cc54190a768e7ba4f3bf63f14baa45658f7a")
         self.assertEqual(
             m["patched_elite_sha256"],
-            "0503ba2d8b9133b346061153c7044f53c878fa014ee282b97c9d4f68ff5a8134")
+            "905d37011bf88a29c73eada2ddc9534a48733fd186d851759288bb8c9134eba4")
         self.assertEqual(
             m["handler_sha256"],
             "517b106c066eb99a8fea455e38c32c1eeb903393fb6b754c7c7bb31040aa4638")
         self.assertEqual(m["handler_size"], 760)
         self.assertEqual(
+            m["port_name_handler_sha256"],
+            "7b7e535abaa1c5d89b21cb670981865f8e4abf55198c60369367674942f8e564")
+        self.assertEqual(m["port_name_handler_size"], 304)
+        self.assertEqual(
+            m["port_name_set_handler_sha256"],
+            "77ca53a1f9fefcf25cdde495ba680af998f0d1ec8a0505943f0dbad55a292ae2")
+        self.assertEqual(m["port_name_set_handler_size"], 500)
+        self.assertEqual(
             fwimage.mconst(m, "auth_v2_handler_vaddr"), 0xc0045764)
         self.assertEqual(fwimage.mconst(m, "gzip_mtime"), 0x64522593)
         self.assertEqual(fwimage.mconst(m, "handler_offset"), 0x164a00)
         self.assertEqual(fwimage.mconst(m, "descriptor_offset"), 0xa4b60)
+        self.assertEqual(fwimage.mconst(m, "port_name_tlv_id"), 0xb000)
+        self.assertEqual(m["port_name_descriptor_entry"], 21)
+        self.assertEqual(
+            fwimage.mconst(m, "port_name_descriptor_offset"), 0xa4b70)
+        self.assertEqual(
+            fwimage.mconst(m, "port_name_handler_offset"), 0x164d00)
+        self.assertEqual(
+            fwimage.mconst(m, "port_name_handler_vaddr"), 0xc0164d00)
+        self.assertEqual(
+            fwimage.mconst(m, "port_name_set_handler_offset"), 0x164e30)
+        self.assertEqual(
+            fwimage.mconst(m, "port_name_set_handler_vaddr"), 0xc0164e30)
+        self.assertEqual(
+            fwimage.mconst(m, "port_count_vaddr"), 0xc0031a64)
+        self.assertEqual(
+            fwimage.mconst(m, "config_read_vaddr"), 0xc004c8dc)
+        self.assertEqual(
+            fwimage.mconst(m, "config_write_vaddr"), 0xc004ca0c)
 
     def test_lcg_hmac_key(self):
         self.assertEqual(

@@ -1,25 +1,34 @@
 # GS116Ev2 firmware FDB patch
 
-This repository builds a patched, stock-web-upgrade-compatible **V2.6.0.50p2**
-firmware for the Netgear **GS116Ev2** switch. It adds a read-only NSDP TLV
-`0x0015` that pages out the switch's raw MAC/FDB table (interface type,
-interface id, VLAN id, MAC address) to network management tools such as
+This repository builds a patched, stock-web-upgrade-compatible **V2.6.0.50p4**
+firmware for the Netgear **GS116Ev2** switch. It adds an authenticated NSDP
+TLV `0x0015`, which pages out the switch's raw MAC/FDB table (interface type,
+interface id, VLAN id, MAC address), and a read/write NSDP TLV `0xB000`, which
+exposes and updates the per-port descriptions configured in the stock web UI
+(one TLV per port, `[port][description]`) for network management tools such as
 dragoman.
 
 **Supported models:** Netgear **GS116Ev2** (live-tested) and **JGS516PE**. Netgear
 distributes one `JGS516PE_GS116Ev2` firmware image, so JGS516PE is expected to be
 firmware-identical to GS116Ev2 and uses the same `JGS516PE` outer product ID; however,
 **this patch has not been tested on JGS516PE hardware**. Validate it on a JGS516PE before
-relying on it there. In p2 the FDB TLV requires an 8-byte NSDP **auth-v2 token** (derived
-from the most recent TLV `0x0017` salt, switch MAC, and NSDP password); stock
-firmware still answers TLV `0x0015` as unsupported, and clients should fall
-back to an empty `mac_table`.
+relying on it there. In p2 and later the FDB TLV requires an 8-byte NSDP
+**auth-v2 token** (derived from the most recent TLV `0x0017` salt, switch MAC,
+and NSDP password). The `0xB000` port-name TLV reads are unauthenticated like
+stock read TLVs; `0xB000` writes use the stock NSDP write path, which requires
+TLV `0x001a` with the auth-v2 token earlier in the same NSDP set request (no
+auth bytes go inside the `0xB000` value). Stock firmware answers TLV `0x0015`
+and `0xB000` as unsupported, and clients should fall back to an empty
+`mac_table` and port-number-only labels.
 
-The patch repurposes unused NSDP descriptor entry 20 (`0x0015`), adds a small
-MIPS32 big-endian get handler at the end of the inner image, and rebuilds all
-inner/outer image headers so the result is accepted by the stock web upgrade.
-Stock firmware remains supported: a stock GS116Ev2 answers TLV `0x0015` with
-"unsupported", and clients should fall back to an empty `mac_table`.
+The patch repurposes unused NSDP descriptor entry 20 (`0x0015`) for the FDB
+TLV and entry 21 (`0x0016`) for the GS110EMX-compatible port-name TLV
+`0xB000` with read+write flags (`0x03`), adds three small MIPS32 big-endian
+handlers (FDB get, port-name get, port-name set) at the end of the inner
+image, and rebuilds all inner/outer image headers so the result is accepted
+by the stock web upgrade. Stock firmware remains supported: a stock GS116Ev2
+answers TLV `0x0015` and `0xB000` with "unsupported", and clients should fall
+back to an empty `mac_table` and port-number-only labels.
 
 ## No firmware redistribution
 
@@ -50,13 +59,23 @@ before touching a live switch.
 
 - Target models: Netgear GS116Ev2 (tested live) and JGS516PE (firmware-identical expected; **untested**) (product ID in image: `JGS516PE`, OEM `NETGEAR`)
 - Stock base: V2.6.0.50 (outer image metadata; inner image is stock QCA `0.0.0.0`)
-- Final custom version: **2.6.0.50p2** (10 characters; auth-required revision; p1 history retained in docs)
+- Final custom version: **2.6.0.50p4** (10 characters; port-name TLV write path added; p1/p2/p3 history retained in docs)
 - Architecture: MIPS32 big-endian, o32 ABI, base `0xc0000000`, entry `0xc0000100`
-- New interface: read-only NSDP TLV `0x0015`, 10-byte request
-  (`u16 BE start` + 8-byte auth-v2 token), compact 10-byte records, 6 per page
-- Patch location: NSDP descriptor entry 20 (`0xc00a4b60`), handler at `0xc0164a00`
-- Stock fallback: TLV `0x0015` returns NSDP result `0x0300`; clients leave
-  `mac_table` empty and keep reporting normally
+- New interfaces:
+  - read-only NSDP TLV `0x0015`: 10-byte request
+    (`u16 BE start` + 8-byte auth-v2 token), compact 10-byte records, 6 per page
+  - NSDP TLV `0xB000` (`PORT_NAME`): bulk empty read returns one TLV per
+    port, value `[u8 port][description]` (max 64 bytes, no NUL); a 1-byte read
+    value `[port]` returns just that port; an empty description is a 1-byte
+    `[port]` TLV. A set value `[u8 port][name]` (1..64 bytes; length 1
+    clears) updates config item 1039 and persists it through the stock config
+    write path; writes require stock NSDP auth-v2 TLV `0x001a` in the same
+    request and printable ASCII names (0x20..0x7e)
+- Patch locations: NSDP descriptor entry 20 (`0xc00a4b60`) with handler at
+  `0xc0164a00`, and descriptor entry 21 (`0xc00a4b70`, flags `0x03`) with get
+  handler at `0xc0164d00` and set handler at `0xc0164e30`
+- Stock fallback: TLV `0x0015` and `0xB000` return NSDP result `0x0300`;
+  clients leave `mac_table` empty and fall back to port numbers
 
 ## Quick start
 
@@ -89,7 +108,7 @@ make test
 ```
 
 The uploadable outer image is
-`build/patched_update-2.6.0.50p2.bin`. Before flashing, confirm that offline
+`build/patched_update-2.6.0.50p4.bin`. Before flashing, confirm that offline
 verification passes and that the image hash matches the value printed by the
 build/verification output.
 
@@ -109,8 +128,7 @@ build/verification output.
    [docs/protocol.md](docs/protocol.md).
 
 See [docs/versioning.md](docs/versioning.md) for why the custom version is
-`2.6.0.50p2` (auth-required revision) and how the outer header version is
-displayed.
+`2.6.0.50p4` and how the outer header version is displayed.
 
 ## Documentation
 
@@ -125,10 +143,10 @@ displayed.
   free-space limits, and testing.
 - [docs/protocol.md](docs/protocol.md) — authenticated TLV `0x0015` request,
   auth-v2 token/errors, paging, stock firmware behavior, filter-id mapping,
-  and backend behavior.
+  backend behavior, and the `0xB000` port-name TLV.
 - [docs/versioning.md](docs/versioning.md) — where version strings are read,
-  tested `2.6.0.50-patch1`/`2.6.0.50p1` history, and the `2.6.0.50p2`
-  auth-required decision.
+  tested `2.6.0.50-patch1`/`2.6.0.50p1` history, the `p2` auth-required
+  decision, the `p3` read-only port-name revision, and the `p4` write path.
 - [docs/live-testing.md](docs/live-testing.md) — UART access, read-only CLI
   commands, FDB tracing, web upload details, NSDP/dragoman verification, and
   FDB interpretation notes.

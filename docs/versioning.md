@@ -1,24 +1,54 @@
-# Version strings and the `2.6.0.50p2` auth-required revision
+# Version strings and the `2.6.0.50p4` port-name write revision
 
 Related: [firmware format](firmware-format.md) · [patching guide](patching-guide.md) ·
 [protocol](protocol.md) · [live testing](live-testing.md)
 
-The patched firmware uses the custom version **`2.6.0.50p2`** (patch serial
-2) for the shared Netgear **JGS516PE_GS116Ev2** image. It has been tested on
+The patched firmware uses the custom version **`2.6.0.50p4`** (patch serial
+4) for the shared Netgear **JGS516PE_GS116Ev2** image. It has been tested on
 GS116Ev2; JGS516PE is expected to be firmware-identical but is **untested on
-JGS516PE hardware**. This document records how version strings are read on the GS116Ev2, the
-live tests that established the 10-character `p1` format, and why p2 is the
-auth-required revision.
+JGS516PE hardware**. This document records how version strings are read on the
+GS116Ev2, the live tests that established the 10-character `p1` format, why
+`p2` made the FDB TLV auth-required, what `p3` added, and what `p4` adds.
 
-## p2 revision (current): auth-v2 required for TLV `0x0015`
+## p4 revision (current): port-name TLV `0xB000` write path
 
-`p2` is the **auth-required** patch revision: the FDB TLV `0x0015` request is
-now 10 bytes (`u16 start` + 8-byte NSDP auth-v2 token) and the handler calls
+`p4` adds a set handler `port_name_tlv_set` at `0xc0164e30` (file offset
+`0x164e30`, 500 bytes) for descriptor entry 21 (`0xc00a4b70`) and changes its
+flags from `0x01` to `0x03` (read+write). The get handler at `0xc0164d00` is
+updated to return explicit errors (`4` TLV length error, `5` TLV value error,
+`2` config read failure; no output modification on failure). Set requests use
+the stock NSDP write path, which requires TLV `0x001a` auth-v2 earlier in the
+same request; the `0xB000` value itself is `[u8 port][name]` with 1..64 bytes
+(length 1 clears, 2..64 sets 1..63 printable ASCII bytes), and the handler
+reads/writes config item 1039 via `0xc004c8dc` / `0xc004ca0c` (1536-byte
+config blob), skipping writes when the record is unchanged. The `0xB000` read
+path remains unauthenticated like stock read TLVs and gated only by Plus
+Utility. `p2` FDB auth-v2 and `p3` read behavior are otherwise unchanged.
+
+## p3 revision: read-only port-name TLV `0xB000`
+
+`p3` added a second read-only NSDP TLV, `0xB000` (`PORT_NAME`), on descriptor
+entry 21 (`0xc00a4b70`, stock dummy `0x0016`). Its handler at `0xc0164d00`
+read the stock web UI "Port Description" records from config item 1039
+(`0x040f`) through `0xc004c8dc` and returned the GS110EMX-compatible format of
+one TLV per port (`u8 port` + description bytes, no NUL; empty description was
+a 1-byte `[port]` TLV). The request used stock bulk dispatch (`get_type=1`)
+with an empty value, or a 1-byte port number for a single port. p3 had
+`flags=0x01` (read-only) and no set handler. The TLV was unauthenticated like
+stock read TLVs and gated only by the switch's Plus Utility setting. The `p2`
+FDB TLV `0x0015` and its auth-v2 requirement were unchanged.
+
+## p2 revision: auth-v2 required for TLV `0x0015`
+
+`p2` is the **auth-required** FDB patch revision: the FDB TLV `0x0015` request
+is 10 bytes (`u16 start` + 8-byte NSDP auth-v2 token) and the handler calls
 the firmware auth handler `0xc0045764` before using the cursor. `p1` (the
 unauthenticated FDB TLV) remains on the prior branch/commit as rollback
 history. Both names are 10 characters, so `2.6.0.50p2` has the same complete
 web-UI display length as the live-tested `p1` format; the live display test
 below was performed with `p1`, and `p2` was chosen to preserve that length.
+`p3` and `p4` keep the same 10-character format and add the port-name TLV
+with its p4 write path.
 
 ## Where the displayed version comes from
 
@@ -89,19 +119,21 @@ keeps the same 10-character format.
 
 ## Decision
 
-- Use **`2.6.0.50p2`** as the custom version for patch revision 2
-  (auth-required FDB TLV). `2.6.0.50p1` is retained as the previous
-  unauthenticated revision and history in this document.
-- Use `2.6.0.50p3`, `2.6.0.50p4`, ... for later revisions; keep the suffix
-  short so the total stays **<= 10 characters** if the web UI must show the
-  complete version. Longer strings still work in boot/NSDP but are truncated
-  in the web UI.
+- Use **`2.6.0.50p4`** as the current custom version for patch revision 4
+  (port-name TLV `0xB000` read/write plus p2 auth-required FDB TLV `0x0015`).
+  `2.6.0.50p3` is retained as the previous read-only port-name revision,
+  `2.6.0.50p2` as the FDB-auth revision, and `2.6.0.50p1` as the earlier
+  unauthenticated FDB revision in history.
+- Use `2.6.0.50p5`, ... for later revisions; keep the suffix short so the
+  total stays **<= 10 characters** if the web UI must show the complete
+  version. Longer strings still work in boot/NSDP but are truncated in the web
+  UI.
 - Avoid `+` build metadata (ambiguity/query-string/JS cache-busting issues).
 - Keep the stock product id `JGS516PE`, OEM id `NETGEAR`, header length
   `0x100`, gzip filename `elite.bin`, and recompute all validation fields.
 - Pin the chosen values in `firmware/manifest.json` (`stock_version`,
   `patched_version`, optional `patch_serial`) and name generated local files
-  accordingly, e.g. `build/patched_update-2.6.0.50p2.bin`.
+  accordingly, e.g. `build/patched_update-2.6.0.50p4.bin`.
 
 ## Active-image identity
 

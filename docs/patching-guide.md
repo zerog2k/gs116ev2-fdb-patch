@@ -4,13 +4,18 @@ Related: [firmware format](firmware-format.md) · [build](build.md) ·
 [protocol](protocol.md) · [live testing](live-testing.md) ·
 [recovery](recovery.md)
 
-This guide documents how the TLV `0x0015` FDB patch works and how to extend
-the same image for other read-only purposes. The shared Netgear image is named
-`JGS516PE_GS116Ev2`; the patch was tested on the **GS116Ev2** and is expected to
-be firmware-identical on **JGS516PE**, but is **untested on JGS516PE hardware**. All unmodified image offsets are
-file offsets in the logical inner image; virtual address = `0xc0000000 +
-offset`. The handler source in this repository is `src/fdb_tlv_get.S` with
-linker script `src/link.ld`; the stock binary is never committed.
+This guide documents how the TLV `0x0015` FDB patch and the TLV `0xB000`
+port-name read/write patch work and how to extend the same image for other
+purposes. The shared Netgear image is named `JGS516PE_GS116Ev2`; the patch was
+tested on the **GS116Ev2** and is expected to be firmware-identical on
+**JGS516PE**, but is **untested on JGS516PE hardware**. All unmodified image
+offsets are file offsets in the logical inner image; virtual address =
+`0xc0000000 + offset`. The handler sources in this repository are
+`src/fdb_tlv_get.S` (linker script `src/link.ld`, address `0xc0164a00`),
+`src/port_name_tlv.S` (linker script `src/port_name_link.ld`, address
+`0xc0164d00`), and `src/port_name_set_tlv.S` (linker script
+`src/port_name_set_link.ld`, address `0xc0164e30`); the stock binary is never
+committed.
 
 ## Code and data map
 
@@ -25,10 +30,19 @@ linker script `src/link.ld`; the stock binary is never committed.
 | NSDP get dispatch | `0xc0043280` | `0x43280` | checks descriptor flags/get_type |
 | NSDP TLV `0x001a` auth handler | `0xc0045764` | `0x45764` | validates 8-byte auth-v2 token (a0=&u16 len, a1=token); 0x0d wrong / 0x0e lockout |
 | `__tlv_get_one` | `0xc0042ecc` | `0x42ecc` | `get_type=0` single-value dispatch, 0x40-byte output buffer |
+| `__tlv_get_bulk` | `0xc0042fac` | `0x42fac` | `get_type=1` loops port `1..port_count`, passing a 1-byte port request to `__tlv_get_one` |
+| Port count API | `0xc0031a64` | `0x31a64` | returns cached port count (`0xdd0114ac`; 16 on GS116Ev2/JGS516PE) |
+| Config read API | `0xc004c8dc` | `0x4c8dc` | `(id, buf, len)` returns 0 on success / 4 on failure; type-4 blob copy via `0xc0051444` |
+| Config write API | `0xc004ca0c` | `0x4ca0c` | `(id, buf, len)`; writes/persists config items (including 1039); group index 1 callback `0xc0042980` persists writes via this API |
+| Config 1039 (`0x040f`) | — | — | 1536 bytes = 24 × 64-byte port descriptions; port `p` at `(p-1)*64` |
 | NSDP TLV append | `0xc0042d20` | `0x42d20` | appends `u16 id, u16 len, value` |
 | NSDP response buffer cap | `0x5c0` | — | passed at `0xc0050a04`/`0xc0050a08`, `0xc0044018`/`0xc0044044` |
-| Descriptor entry 20 | `0xc00a4b60` | `0xa4b60` | TLV `0x0015`, repurposed as read-only FDB get |
+| Descriptor entry 20 | `0xc00a4b60` | `0xa4b60` | TLV `0x0015`, repurposed as read-only FDB get (`get_type=0`) |
+| Descriptor entry 21 | `0xc00a4b70` | `0xa4b70` | stock dummy `0x0016`, repurposed as read/write port-name TLV `0xB000` (`flags=0x03`, `get_type=1`) |
 | Patched FDB handler | `0xc0164a00` | `0x164a00` | 760 bytes (`0x2f8`), name `fdb_tlv_get` |
+| Patched port-name get handler | `0xc0164d00` | `0x164d00` | 304 bytes (`0x130`), name `port_name_tlv_get` |
+| Patched port-name set handler | `0xc0164e30` | `0x164e30` | 500 bytes (`0x1f4`), name `port_name_tlv_set` |
+| Web port-description handler | `0xc0028f94` | `0x28f94` | stock ASP handler; reads/writes config 1000 and 1039, updates 64-byte record for port |
 | CLI dispatcher | `0xc0032820` | `0x32820` | top-level serial/web-debug CLI |
 | UART output | `0xc0013200` | `0x13200` | polls `0xb8060014`, writes bytes to `0xb8060000` |
 | Web debug handler | `0xc00270d0` | `0x270d0` | `/config/debug.htm`, `submitId=debug`, field `debugCmd` |
@@ -86,6 +100,53 @@ max_output_len` (header/alignment overhead included) and fails that TLV if the
 buffer is full. The handler's 64-byte maximum easily fits, but combining many
 large TLVs in one NSDP request can exhaust `0x5c0` bytes.
 
+### Port-name TLV `0xB000` get/set ABI
+
+The get handler at `0xc0164d00` (`port_name_tlv_get`) is a bulk get handler
+(`get_type = 1`) with the same o32 get ABI as above (`$a0` = `&u16 out_len`,
+`$a1` = request value, `$a2` = 0x40-byte output buffer). Its stack frame is
+`0x430` bytes, 8-byte aligned: `sp+0x00..0x0f` is the o32 outgoing argument
+area, `sp+0x10..0x40f` is a 1024-byte config buffer, and `$s0-$s3`/`$ra` are
+saved at `sp+0x410..0x420`. It requires request length exactly `1` (else return
+`4`, TLV length error), validates port `1..port_count` via `0xc0031a64` and
+`<= 16` (else return `5`, TLV value error), zeroes the target 64-byte record
+inside the buffer, and calls `0xc004c8dc(1039, buffer, port * 64)` with the
+buffer at `sp+0x10`. A nonzero config read returns `2` (explicit config
+failure, not a length error) without touching `out_len` or output. On success
+it emits `[port][description bytes up to 63, stopping at NUL]` and sets
+`out_len = 1 + count`; an empty description is the 1-byte `[port]` value.
+
+The set handler at `0xc0164e30` (`port_name_tlv_set`) is called by stock NSDP
+set dispatch only after the stock write parser has validated the required
+TLV `0x001a` auth-v2 preamble (no auth bytes are placed inside the `0xB000`
+value). Set ABI:
+
+- `$a0` = pointer to `u16 request_len` (request TLV value length)
+- `$a1` = pointer to request TLV value (`u8 port` + 0..63 description bytes)
+- `$a2` = pointer to 64-byte zeroed scratch buffer (unused)
+- return `$v0` = `0` success, `4` TLV length error, `5` TLV value error, `2`
+  config read/write failure. `out_len` and the scratch/output buffer are never
+  modified.
+
+The set handler stack frame is `0x630` bytes, 8-byte aligned:
+`sp+0x00..0x0f` outgoing argument area, `sp+0x10..0x60f` 1536-byte config
+buffer, and saved `$s0`, `$s1`, `$s3`, `$s4`, `$ra` at `sp+0x610..0x620`.
+Request length must be `1..64` (length 1 clears; length 2..64 sets 1..63 name
+bytes); invalid length returns `4`. Port must be `1..port_count` (via
+`0xc0031a64`) and `<= 16`, and every name byte must be printable ASCII
+`0x20..0x7e`; otherwise return `5`. It zeroes the 1536-byte buffer, calls
+`0xc004c8dc(1039, buffer, 1536)` (nonzero -> `2`), computes
+`record = buffer + (port - 1) * 64`, and compares the existing NUL-terminated
+record with the requested name plus NUL. If identical it skips the write and
+returns `0` to avoid unnecessary flash wear. Otherwise it zeroes all 64 record
+bytes, copies the name bytes (leaving the trailing NUL), and calls
+`0xc004ca0c(1039, buffer, 1536)` (nonzero -> `2`). `0xc004ca0c` is the stock
+config write API used by the web UI; the stock group-index-1 callback
+`0xc0042980` persists writes through it, so successful writes follow the same
+persistence path as web UI port-description changes (offline-verified via
+disassembly/emulation, not live-tested). Each changed write rewrites the full
+1536-byte config item.
+
 ### NSDP descriptor format
 
 Each descriptor is 16 bytes, big-endian:
@@ -113,6 +174,18 @@ patched: 0015 0040 0100 0000 c016 4a00 0000 0000
 
 That is `id=0x0015`, `f2=0x0040`, `flags=0x01` (read-only), `get_type=0`,
 `reserved=0`, `get_handler=0xc0164a00`, `set_handler=0`.
+
+Entry 21 at file offset `0xa4b70` / virtual `0xc00a4b70`:
+
+```text
+stock:   0016 0040 0200 0000 0000 0000 0000 0000
+p3:      b000 0040 0100 0000 c016 4d00 0000 0000
+p4:      b000 0040 0300 0000 c016 4d00 c016 4e30
+```
+
+p4 sets `id=0xB000`, `f2=0x0040`, `flags=0x03` (read+write),
+`get_type=0x01` (bulk per-port), `reserved=0`, `get_handler=0xc0164d00`, and
+`set_handler=0xc0164e30`.
 
 ## How the patch works
 
@@ -165,32 +238,82 @@ duplicates). The handler is stateless and re-enumerates from interface 0 on
 every page request, so high `start` cursors cost O(entries up to `start`)
 hardware calls.
 
+### Port-name get/set implementation (p4)
+
+`port_name_tlv_get` (`0xc0164d00`, 76 instructions / 304 bytes):
+
+1. Require request length (`*(u16*)$a0`) exactly `1`; otherwise return `4`
+   without touching `out_len` or output.
+2. Read `port = request[0]`; reject `0`, values above `port_count` returned by
+   `0xc0031a64`, and values above `16` with return code `5`.
+3. Compute `record = sp + 0x10 + (port - 1) * 64` and zero that 64-byte record
+   inside the 1024-byte config buffer at `sp+0x10`.
+4. Call `0xc004c8dc(1039, sp+0x10, port * 64)`. Nonzero return -> return `2`
+   (no output changes, no empty-[port] fallback).
+5. Emit `port` at output[0], copy up to 63 description bytes stopping at NUL,
+   write `out_len = 1 + copied`, return `0`.
+
+`port_name_tlv_set` (`0xc0164e30`, 125 instructions / 500 bytes):
+
+1. Require request length `1..64`; `0` or `> 64` returns `4`.
+2. Read `port = request[0]`; reject `0`, values above `port_count` from
+   `0xc0031a64`, and values above `16` with return code `5`.
+3. Validate every one of the `len - 1` name bytes is in `0x20..0x7e`; any
+   other byte returns `5` before any config access.
+4. Zero the 1536-byte local buffer, call `0xc004c8dc(1039, sp+0x10, 1536)`;
+   nonzero returns `2`.
+5. Compare the existing record at `buffer + (port - 1) * 64` against the
+   requested name bytes followed by NUL. If equal, skip the config write and
+   return `0`.
+6. Otherwise zero all 64 record bytes, copy the name bytes leaving the NUL,
+   call `0xc004ca0c(1039, sp+0x10, 1536)`; nonzero returns `2`, else return
+   `0`.
+
+Neither handler has `$gp`, `jalr`, `syscall`, or `break`; all branches stay
+inside the handler. The only calls are `0xc0031a64` then `0xc004c8dc` in the
+get handler, and `0xc0031a64`, `0xc004c8dc`, `0xc004ca0c` in the set handler.
+
 ### Free-space limits
 
 - Stock inner image ends at file offset `0x1649fc` (length `0x1649fc`).
-- Handler is appended at aligned offset `0x164a00` (virtual `0xc0164a00`); the
-  four-byte gap `0x1649fc..0x1649ff` is zero-filled. New code must not
-  overlap the startup `.data` copy range ending at `0xc01649fc` or BSS range
-  at `0xdd...`.
+- The FDB handler is appended at aligned offset `0x164a00` (virtual
+  `0xc0164a00`), 760 bytes (`0x2f8`, ends `0x164cf8`); the four-byte gap
+  `0x1649fc..0x1649ff` is zero-filled. The port-name get handler follows at
+  aligned offset `0x164d00` (virtual `0xc0164d00`), 304 bytes (`0x130`, ends
+  `0x164e30`), after an 8-byte zero gap `0x164cf8..0x164cff`. The port-name
+  set handler follows immediately at `0x164e30` (virtual `0xc0164e30`), 500
+  bytes (`0x1f4`), ending at `0x165024`. New code must not overlap the startup
+  `.data` copy range ending at `0xc01649fc` or BSS range at `0xdd...`.
 - `running_image` partition is `0x200000` bytes; free space after the stock
-  inner image is `0x9b604` bytes minus the appended handler/gap. The patched
-  inner image is `0x164cf8` bytes (`0x164a00 + 0x2f8`).
+  inner image is `0x9b604` bytes minus the appended handlers/gaps. The patched
+  inner image is `0x165024` bytes.
 - `image_a` and `image_b` are each `0xc0000` bytes. The maximum accepted outer
   payload (`image_length`) is `0xbff00`; the current patched outer image is
-  `0x5d969` bytes, leaving ample room. The loader's generic check allows up to
-  `0x17ff00`, but stock web/TFTP upgrade rejects payloads above `0xbff00`.
+  `0x5db03` bytes (383,747), leaving ample room. The loader's generic check
+  allows up to `0x17ff00`, but stock web/TFTP upgrade rejects payloads above
+  `0xbff00`.
+- Pinned p4 SHA-256 values: FDB handler
+  `517b106c066eb99a8fea455e38c32c1eeb903393fb6b754c7c7bb31040aa4638`, port-name
+  get handler `7b7e535abaa1c5d89b21cb670981865f8e4abf55198c60369367674942f8e564`,
+  port-name set handler
+  `77ca53a1f9fefcf25cdde495ba680af998f0d1ec8a0505943f0dbad55a292ae2`,
+  patched inner
+  `905d37011bf88a29c73eada2ddc9534a48733fd186d851759288bb8c9134eba4`, patched
+  outer `070fa46a56df9bdcf8ac2d6956e9cc54190a768e7ba4f3bf63f14baa45658f7a`.
 
 ## Extending the firmware
 
 ### Add or change a TLV
 
-1. Choose an unused descriptor entry (entry 21 at `0xc00a4b70` / id `0x0016`
-   is the next dummy). Do **not** add a 63rd entry without patching the
-   `0x3e` lookup limit at `0xc0049454` and relocating following string data at
-   `0xa4e00`.
-2. Set the descriptor `id`, `flags` (`0x01` read-only), `get_type=0` (or a
-   bulk type if you implement that ABI), `f2` to the declared maximum value
-   length, and `get_handler` to your function's virtual address.
+1. Entries 20 (`0x0015`) and 21 (`0xB000`) are now used; all 62 descriptor
+   entries are populated. Choose another repurposable entry or do **not** add a
+   63rd entry without patching the `0x3e` lookup limit at `0xc0049454` and
+   relocating following string data at `0xa4e00`.
+2. Set the descriptor `id`, `flags` (`0x01` read-only, `0x03` read+write),
+   `get_type` (`0` for `__tlv_get_one`, `1` for per-port bulk), `f2` to the
+   declared maximum value length, `get_handler` to your get function's virtual
+   address, and `set_handler` to your set function's virtual address (or `0`
+   when read-only).
 3. Place code in the inner image's free space (at/after `0xc01649fc`; aligned
    preferred) and keep it within `running_image`/outer payload limits.
 4. Remember the 0x40-byte output buffer per TLV and the shared 0x5c0-byte NSDP
@@ -199,13 +322,17 @@ hardware calls.
 
 ### Change the handler
 
-Edit `src/fdb_tlv_get.S` (or add a new `.S`), adjust `src/link.ld` placement
-if the entry moves, update descriptor `get_handler` accordingly, and rebuild.
-The handler uses absolute `jal 0xc0045764` (auth) and `jal 0xc0038c44` (FDB), so
-the link address must match where the bytes are placed in the inner image. Preserve callee-saved registers,
-stack alignment, and the ABI above; avoid `$gp`/`jalr` unless you know the
-firmware register state. Verify disassembly, branch targets, and emulation
-before flashing.
+Edit `src/fdb_tlv_get.S`, `src/port_name_tlv.S`, or
+`src/port_name_set_tlv.S` (or add a new `.S`), adjust the linker script
+placement if an entry moves, update descriptor handlers accordingly, and
+rebuild. `fdb_tlv_get` uses absolute `jal 0xc0045764` (auth) and `jal
+0xc0038c44` (FDB); `port_name_tlv_get` uses absolute `jal 0xc0031a64` (port
+count) and `jal 0xc004c8dc` (config read); `port_name_tlv_set` uses absolute
+`jal 0xc0031a64` (port count), `jal 0xc004c8dc` (config read), and `jal
+0xc004ca0c` (config write). The link address must match where the bytes are
+placed in the inner image. Preserve callee-saved registers, stack alignment,
+and the ABIs above; avoid `$gp`/`jalr` unless you know the firmware register
+state. Verify disassembly, branch targets, and emulation before flashing.
 
 ### Add a CLI or HTTP hook
 
@@ -236,7 +363,7 @@ After patching code/descriptors:
    [firmware-format.md](firmware-format.md) (filename `elite.bin`, mtime
    `0x64522593`, XFL 0, OS 3).
 3. Copy the stock outer header, set the outer version at `0x10` to the custom
-   version (`2.6.0.50p2`), keep OEM `NETGEAR` and product `JGS516PE`, and
+   version (`2.6.0.50p4`), keep OEM `NETGEAR` and product `JGS516PE`, and
    recompute outer `0x74`, `0x78`, `0xde`, `0xee`, `0xfe`.
 4. Ensure `0x100 + outer image_length == file length`, outer length
    `<= 0xc0000`, and payload length `<= 0xbff00`.
@@ -269,16 +396,31 @@ byte/flag is wrong; make a full backup first and follow
    formulas, descriptor packing, record/page encoding, and edge cases.
 2. **Offline verifier** (`make verify`): verifies stock/patched inner/outer
    headers, all HMAC/checksum formulas, gzip round-trip (zlib `wbits=31/47`),
-   exact descriptor bytes, handler placement/size, and disassembly invariants.
-   The reference verifier performs 1123 checks and ends with `ALL ... CHECKS
-   PASSED`.
-3. **Disassembly checks**: capstone disassembles all 760 handler bytes (190
-   MIPS32 BE instructions), checks exactly two calls in order (`jal
+   exact descriptor bytes for entries 20 and 21, all three handler placements
+   (including zero gaps) and sizes, and disassembly invariants. The reference
+   verifier performs 1638 checks and ends with `ALL ... CHECKS PASSED`.
+3. **Disassembly checks**: capstone disassembles all 760 FDB handler bytes
+   (190 MIPS32 BE instructions), checks exactly two calls in order (`jal
    0xc0045764` auth at `0xc0164a54`, `jal 0xc0038c44` FDB at `0xc0164b30`),
    all 22 branch targets stay inside the handler, no
    `$gp`/`jalr`/`syscall`/`break`, frame size/register save/restore, output
    bounds `<= 0x3f`, length==10 validation, and auth ABI (`auth_len=8` at
-   `sp+0x88`, token pointer `request+2`).
+   `sp+0x88`, token pointer `request+2`). It also disassembles all 304
+   port-name get handler bytes (76 instructions, 8 branches), checks exactly
+   two calls in order (`jal 0xc0031a64` port count at `0xc0164d40`, `jal
+   0xc004c8dc` config read at `0xc0164d94`), branch targets inside the
+   handler, no `$gp`/`jalr`/`syscall`/`break`, `0x430` frame and
+   `$s0-$s3`/`$ra` save/restore, request length==1, error codes 4/5/2, port
+   bound `<=16`, config id 1039 into `sp+0x10` with `port*64` read length,
+   and 63-byte name cap. It disassembles all 500 port-name set handler bytes
+   (125 instructions, 18 branches), checks exactly three calls in order (`jal
+   0xc0031a64` port count at `0xc0164e74`, `jal 0xc004c8dc` config read at
+   `0xc0164f08`, `jal 0xc004ca0c` config write at `0xc0164fd0`), branch
+   targets inside the handler, no `$gp`/`jalr`/`syscall`/`break`, `0x630`
+   frame and `$s0/$s1/$s3/$s4`/`$ra` save/restore, request length 1..64,
+   printable ASCII 0x20..0x7e check, 1536-byte buffer/config read/write
+   constants, 64-byte record clear, error codes 4/5/2, and no stores through
+   out_len/request/scratch pointers.
 4. **Unicorn emulation**: models firmware `0xc0045764` auth handler and
    `fdb_mac_getnext` with synthetic stubs and checks valid token, wrong token
    `0x0d` (NSDP `0x0d00`), lockout `0x0e` (NSDP `0x0e00`), token pointer/length
@@ -287,13 +429,31 @@ byte/flag is wrong; make a full backup first and follow
    fallback sweep order (26 probes with flag=1 then 26 with flag=0), filter
    order ports `0..16` then trunks `0..8`, paging/cursor boundaries, flag=1
    commit when `start` skips entries, terminal `start=0xffff` with valid auth,
-   register/stack preservation, and no output-buffer overrun. Caveat: the
-   emulation harness relocates addresses at/above `0x80000000` under the same
-   low 28 bits/top nibble 0 because this Unicorn MIPS build cannot map high
-   addresses; the handler has no absolute data/`$gp` references, so behavior
-   is equivalent.
+   register/stack preservation, and no output-buffer overrun. A second
+   emulator models firmware `0xc0031a64` port count and `0xc004c8dc` config
+   read for the get handler, covering all 16 ports, empty descriptions,
+   63-byte names, unterminated 64-byte records, missing config (return 2,
+   output untouched), invalid lengths (return 4) and ports (return 5), and
+   the output guard. A third emulator models port count, config read, and
+   config write (`0xc004ca0c`) for the set handler, covering valid updates
+   that preserve neighbor/inactive records, clear (length 1), maximum
+   63-byte names (length 64), unchanged-record write suppression, invalid
+   lengths 0/65 (return 4), invalid ports 0/17/above port_count (return 5),
+   invalid name bytes 0x1f/0x7f/0xff (return 5), accepted space and `~`,
+   config read failure (return 2, no write), config write failure (return 2,
+   write called), 1536-byte writes, and unchanged out_len/output/registers/
+   stack. Caveat: the emulation harness relocates addresses at/above
+   `0x80000000` under the same low 28 bits/top nibble 0 because this Unicorn
+   MIPS build cannot map high addresses; the handlers have no absolute
+   data/`$gp` references, so behavior is equivalent.
 5. **Live validation**: after a full backup, flash via the stock web UI, check
    boot/UART messages, send read-only NSDP TLV `0x0015` pages, compare with
-   `port N fdb count` on UART, and integrate with dragoman's backend. Never
-   send CLI write commands during validation; see
+   `port N fdb count` on UART, and integrate with dragoman's backend. Send a
+   bulk TLV `0xB000` read and compare each `[port][description]` TLV with the
+   stock web UI "Port Description" column (including empty descriptions).
+   For p4, validate writes on a bench switch using the stock NSDP set path
+   with the required auth-v2 TLV `0x001a` preamble: set, read back in both
+   NSDP and the web UI, clear, and reboot to confirm persistence (see
+   [live-testing.md](live-testing.md)); do not invent live results before
+   running them. Never send CLI write commands during validation; see
    [live-testing.md](live-testing.md) and [protocol.md](protocol.md).

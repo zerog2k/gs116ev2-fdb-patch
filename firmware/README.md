@@ -13,7 +13,7 @@ of:
 To build the patched firmware, fetch the official ZIP from Netgear (or pass a
 local copy of the official ZIP with `make integration FIRMWARE=/path/to.zip`),
 verify the pinned hashes, and build locally under the ignored `build/`
-directory. The patched version is `2.6.0.50p2` (patch serial 2, auth-required FDB TLV).
+directory. The patched version is `2.6.0.50p4` (patch serial 4, auth-required FDB TLV `0x0015` plus read/write port-name TLV `0xB000`; writes require stock NSDP auth-v2 TLV `0x001a` in the same request).
 
 Netgear ships one firmware image for the GS116Ev2 and the 16-port PoE sibling JGS516PE. JGS516PE is expected to be firmware-identical, but the patch has **not** been tested on JGS516PE hardware.
 

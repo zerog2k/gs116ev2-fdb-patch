@@ -22,6 +22,7 @@ GENERATED_TOP_DIRS = ("build", "cache", "dist", "out")
 IMAGE_HEADER_LENGTH = 0x100
 MAGIC = b"music_elite"
 STOCK_DESC20 = bytes.fromhex("00150040020000000000000000000000")
+STOCK_DESC21 = bytes.fromhex("00160040020000000000000000000000")
 
 
 class FirmwareError(RuntimeError):
@@ -39,6 +40,13 @@ def load_manifest(path: str | Path | None = None) -> dict[str, Any]:
         "gzip_mtime", "gzip_filename", "gzip_xfl", "gzip_os",
         "descriptor_entry", "descriptor_offset", "tlv_id", "handler_offset",
         "handler_vaddr", "fdb_getnext_vaddr", "auth_v2_handler_vaddr",
+        "port_name_tlv_id", "port_name_descriptor_entry",
+        "port_name_descriptor_offset", "port_name_handler_sha256",
+        "port_name_handler_size", "port_name_handler_offset",
+        "port_name_handler_vaddr", "port_name_set_handler_sha256",
+        "port_name_set_handler_size", "port_name_set_handler_offset",
+        "port_name_set_handler_vaddr", "port_count_vaddr", "config_read_vaddr",
+        "config_write_vaddr",
         "max_outer_image_length", "max_outer_partition_size",
     )
     missing = [k for k in required if k not in manifest]
@@ -279,60 +287,118 @@ def extract_inner_from_outer(
     return inner
 
 
-def new_descriptor(manifest: dict[str, Any]) -> bytes:
+def new_descriptor(
+    tlv_id: int,
+    get_handler: int,
+    *,
+    f2: int = 0x0040,
+    flags: int = 0x01,
+    get_type: int = 0x00,
+    set_handler: int = 0,
+) -> bytes:
     return struct.pack(
         ">HHBBHII",
-        mconst(manifest, "tlv_id"),
-        0x0040,
-        0x01,  # read-only
-        0x00,  # get_type=0, __tlv_get_one
+        tlv_id,
+        f2,
+        flags,
+        get_type,
         0x0000,
-        mconst(manifest, "handler_vaddr"),
-        0x00000000,
+        get_handler,
+        set_handler,
     )
 
 
 def allowed_inner_diff_offsets(manifest: dict[str, Any]) -> set[int]:
     desc_off = mconst(manifest, "descriptor_offset")
+    port_name_desc_off = mconst(manifest, "port_name_descriptor_offset")
     return (
         set(range(0x74, 0x79))       # image_length + image_checksum
         | set(range(0xDE, 0x100))    # both HMACs + header checksum + pad
         | set(range(desc_off, desc_off + 16))
+        | set(range(port_name_desc_off, port_name_desc_off + 16))
     )
+
+
+def _check_handler(label: str, handler: bytes, manifest: dict[str, Any],
+                    size_key: str, hash_key: str) -> None:
+    if len(handler) == 0 or len(handler) % 4 != 0:
+        raise FirmwareError(f"{label} must be non-empty and 4-byte aligned")
+    if size_key in manifest and len(handler) != int(manifest[size_key]):
+        raise FirmwareError(
+            f"{label} size {len(handler)} != manifest {manifest[size_key]}")
+    if sha256_bytes(handler) != manifest[hash_key]:
+        raise FirmwareError(f"{label} SHA-256 does not match manifest")
 
 
 def patch_inner_image(
     stock_inner: bytes,
     handler: bytes,
     manifest: dict[str, Any],
+    port_name_handler: bytes | None = None,
+    port_name_set_handler: bytes | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Return (patched_inner, info), checking the exact inner diff boundary."""
     desc_off = mconst(manifest, "descriptor_offset")
+    port_name_desc_off = mconst(manifest, "port_name_descriptor_offset")
     handler_off = mconst(manifest, "handler_offset")
+    port_name_handler_off = mconst(manifest, "port_name_handler_offset")
+    port_name_set_handler_off = mconst(
+        manifest, "port_name_set_handler_offset")
     stock_inner_size = int(manifest["inner_elite_size"])
     if len(stock_inner) != stock_inner_size:
         raise FirmwareError(
             f"stock inner size {len(stock_inner)} != expected {stock_inner_size}")
-    if len(handler) == 0 or len(handler) % 4 != 0:
-        raise FirmwareError("handler must be non-empty and 4-byte aligned")
-    if "handler_size" in manifest and len(handler) != int(manifest["handler_size"]):
-        raise FirmwareError(
-            f"handler size {len(handler)} != manifest {manifest['handler_size']}")
-    if sha256_bytes(handler) != manifest["handler_sha256"]:
-        raise FirmwareError("handler SHA-256 does not match manifest")
+    if port_name_handler is None:
+        raise FirmwareError("port name handler is required")
+    if port_name_set_handler is None:
+        raise FirmwareError("port name set handler is required")
+    _check_handler("handler", handler, manifest, "handler_size", "handler_sha256")
+    _check_handler("port name handler", port_name_handler, manifest,
+                    "port_name_handler_size", "port_name_handler_sha256")
+    _check_handler("port name set handler", port_name_set_handler, manifest,
+                    "port_name_set_handler_size",
+                    "port_name_set_handler_sha256")
 
     inner = bytearray(stock_inner)
     if bytes(inner[desc_off:desc_off + 16]) != STOCK_DESC20:
         raise FirmwareError(
             f"unexpected stock descriptor entry at 0x{desc_off:x}: "
             f"{bytes(inner[desc_off:desc_off + 16]).hex()}")
-    new_desc = new_descriptor(manifest)
+    if bytes(inner[port_name_desc_off:port_name_desc_off + 16]) != STOCK_DESC21:
+        raise FirmwareError(
+            f"unexpected stock port-name descriptor entry at "
+            f"0x{port_name_desc_off:x}: "
+            f"{bytes(inner[port_name_desc_off:port_name_desc_off + 16]).hex()}")
+    new_desc = new_descriptor(
+        mconst(manifest, "tlv_id"),
+        mconst(manifest, "handler_vaddr"),
+    )
+    port_name_desc = new_descriptor(
+        mconst(manifest, "port_name_tlv_id"),
+        mconst(manifest, "port_name_handler_vaddr"),
+        flags=0x03,
+        get_type=0x01,
+        set_handler=mconst(manifest, "port_name_set_handler_vaddr"),
+    )
     inner[desc_off:desc_off + 16] = new_desc
+    inner[port_name_desc_off:port_name_desc_off + 16] = port_name_desc
     if len(inner) > handler_off:
         raise FirmwareError(
             f"stock inner extends past handler offset 0x{handler_off:x}")
     inner.extend(b"\x00" * (handler_off - len(inner)))
     inner.extend(handler)
+    if len(inner) > port_name_handler_off:
+        raise FirmwareError(
+            f"handler extends past port-name handler offset "
+            f"0x{port_name_handler_off:x}")
+    inner.extend(b"\x00" * (port_name_handler_off - len(inner)))
+    inner.extend(port_name_handler)
+    if len(inner) > port_name_set_handler_off:
+        raise FirmwareError(
+            f"port-name handler extends past port-name set handler offset "
+            f"0x{port_name_set_handler_off:x}")
+    inner.extend(b"\x00" * (port_name_set_handler_off - len(inner)))
+    inner.extend(port_name_set_handler)
     metrics = update_image_header(inner)
     inner_bytes = bytes(inner)
 
@@ -349,12 +415,32 @@ def patch_inner_image(
         raise FirmwareError("alignment gap is not zero")
     if inner_bytes[handler_off:handler_off + len(handler)] != handler:
         raise FirmwareError("handler bytes not placed correctly")
+    gap_end = port_name_handler_off
+    gap_start = handler_off + len(handler)
+    if inner_bytes[gap_start:gap_end] != b"\x00" * (gap_end - gap_start):
+        raise FirmwareError("gap between handlers is not zero")
+    if inner_bytes[port_name_handler_off:
+                   port_name_handler_off + len(port_name_handler)] != port_name_handler:
+        raise FirmwareError("port name handler bytes not placed correctly")
+    set_gap_start = port_name_handler_off + len(port_name_handler)
+    set_gap_end = port_name_set_handler_off
+    if inner_bytes[set_gap_start:set_gap_end] != b"\x00" * (
+            set_gap_end - set_gap_start):
+        raise FirmwareError(
+            "gap between port name get and set handlers is not zero")
+    if inner_bytes[port_name_set_handler_off:
+                   port_name_set_handler_off + len(port_name_set_handler)] != (
+            port_name_set_handler):
+        raise FirmwareError("port name set handler bytes not placed correctly")
     verify_image_header(inner_bytes, "patched inner")
     return inner_bytes, {
         "handler_size": len(handler),
+        "port_name_handler_size": len(port_name_handler),
+        "port_name_set_handler_size": len(port_name_set_handler),
         "patched_inner_size": len(inner_bytes),
         "metrics": metrics,
         "new_descriptor": new_desc,
+        "port_name_descriptor": port_name_desc,
     }
 
 

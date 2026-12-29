@@ -38,16 +38,32 @@ switch's **Plus Utility** setting gates non-discovery NSDP operations, and the
 p2 patched FDB TLV `0x0015` additionally **requires NSDP auth-v2**: the
 10-byte request carries an 8-byte token derived from the NSDP password, switch
 MAC, and the most recent TLV `0x0017` salt, validated by the firmware TLV
-`0x001a` handler (`0xc0045764`). Neither Plus Utility nor NSDP auth-v2 is
-transport encryption; do not expose management NSDP to untrusted networks/VLANs
-or the internet, and restrict administrative access to the switch.
+`0x001a` handler (`0xc0045764`). The p3/p4 port-name TLV `0xB000` reads are
+unauthenticated like stock read TLVs (for example `0x0C00`): they are gated
+only by the Plus Utility setting and expose the same port descriptions that
+the web UI displays. p4 adds `0xB000` writes, which use the **stock NSDP write
+path**: the stock write parser requires a valid TLV `0x001a` auth-v2 preamble
+earlier in the same set request and validates it via `0xc0045764` before
+calling the new set handler; no auth data goes inside the `0xB000` value.
+The set handler itself validates port/printable-ASCII input and writes config
+item 1039 through `0xc004ca0c`, the same config write API used by the stock
+web UI, so successful writes follow stock config persistence and are subject
+to the same NSDP exposure. Repeated identical port-name values skip the
+config write (`0xc004ca0c` is not called) to avoid unnecessary flash wear, but
+any actual change rewrites the full 1536-byte config item and incurs the
+stock config layer's flash write/erase cost; avoid tight write loops on
+production switches. Neither Plus Utility nor NSDP auth-v2 is transport
+encryption; do not expose management NSDP to untrusted networks/VLANs or the
+internet, and restrict administrative access to the switch.
 
 **Auth lockout caveat:** the firmware increments a failure counter on wrong
 auth-v2 tokens and three failures trigger a lockout timer (`0x0e00` lockout
-result). Clients must use only the correct configured password/token, must not
-retry with a wrong token, and should skip further FDB queries while
-`client.auth_blocked` is set. Never commit passwords, salts, tokens, or session
-cookies; tests use synthetic placeholder tokens only.
+result). This applies to the stock write-parser auth preamble used by p4
+`0xB000` writes as well as the p2 FDB TLV. Clients must use only the correct
+configured password/token, must not retry with a wrong token, and should skip
+further FDB or port-name write queries while `client.auth_blocked` is set.
+Never commit passwords, salts, tokens, or session cookies; tests use synthetic
+placeholder tokens only.
 
 ## Physical UART and debug surface
 

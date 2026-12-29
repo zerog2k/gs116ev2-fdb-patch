@@ -4,9 +4,11 @@ Related: [protocol](protocol.md) · [patching guide](patching-guide.md) ·
 [versioning](versioning.md) · [recovery](recovery.md) ·
 [security and licensing](security-and-licensing.md)
 
-The patch was live-tested only on **GS116Ev2**. **JGS516PE** is expected to be
-firmware-identical (the official image is `JGS516PE_GS116Ev2`) but has **not**
-been tested on JGS516PE hardware.
+The patch revisions were live-tested only on **GS116Ev2**; the p4 `0xB000`
+write path was live-tested there on 2026-12-29 (set, readback, web UI, clear
+and reboot persistence). **JGS516PE** is expected to be firmware-identical (the
+official image is `JGS516PE_GS116Ev2`) but has **not** been tested on any patch
+revision on JGS516PE hardware.
 
 Live work is optional and carries bricking risk. Use only the patch image you
 built and verified locally, back up the full 4 MiB flash first
@@ -98,7 +100,7 @@ Back up the flash and verify the outer image offline before uploading:
 3. Submit a multipart form upload to
    `/config/maintenance_firmware_upgrade.htm` with **only the file part named
    `UpdateSys`** containing the generated outer image
-   (e.g. `patched_update-2.6.0.50p2.bin`). The page's JavaScript disables the
+   (e.g. `patched_update-2.6.0.50p4.bin`). The page's JavaScript disables the
    `UpdateSys_display` text/hidden helper field and the `confirmOK` field
    before submitting, and the stock handler expects only the file part; do not
    send those extra text fields.
@@ -117,7 +119,7 @@ Cookie: <session-cookie>
 Content-Type: multipart/form-data; boundary=<boundary>
 
 --<boundary>
-Content-Disposition: form-data; name="UpdateSys"; filename="patched_update-2.6.0.50p2.bin"
+Content-Disposition: form-data; name="UpdateSys"; filename="patched_update-2.6.0.50p4.bin"
 Content-Type: application/octet-stream
 
 <outer image bytes>
@@ -132,14 +134,110 @@ outer header fields, HMACs, checksum, product compatibility, and total length
 per [firmware-format.md](firmware-format.md); a rejected image never reaches
 reboot.
 
-## Verifying via NSDP and dragoman (p2 auth-v2)
+## Verifying port-name TLV `0xB000` read (p3 and p4)
 
-With the switch running the p2 patched image and Plus Utility-gated NSDP reads
-allowed, read TLV `0x0015` with the dragoman NSDP client. **The request value
-must be 10 bytes:** `u16 BE start` + the 8-byte auth-v2 token for the most
-recent TLV `0x0017` salt. Use only the configured correct password; never send
-an intentionally wrong token to a live switch (three wrong tokens trigger the
-firmware auth lockout timer).
+With the switch running the p3 or p4 patched image and Plus Utility-gated NSDP
+reads allowed, a bulk read requests TLV `0xB000` with no value. Each response
+TLV value is `[u8 port][description bytes]` with no NUL; an empty description
+is a 1-byte TLV containing only the port number. The descriptions are the
+same strings shown in the stock web UI **Status → Port Status** page (“Port
+Description” column).
+
+```sh
+cd /path/to/dragoman
+python3 - <<'PY'
+import os
+import sys
+sys.path.insert(0, "agent")
+from netgear_nsdp import NsdpClient
+pw = os.environ["NETGEAR_NSDP_PW"]
+c = NsdpClient("<switch-ip>", 63322, 63321, password=pw,
+               timeout=2.0, read_retries=2, auth="auth-v2")
+for tag, value in c.read([0xB000]):
+    assert tag == 0xB000
+    port, name = value[0], value[1:]
+    print(port, name.decode("ascii"))
+# Single-port request (1-byte value)
+print(c.read_with_value(0xB000, bytes([1])))
+PY
+```
+
+Expected:
+- bulk request returns one TLV per port (16 on GS116Ev2/JGS516PE), ports
+  1..16 in order;
+- port descriptions match the web UI, including empty ones as 1-byte TLVs;
+- a 63-character web description returns a 64-byte TLV value (port byte +
+  63 name bytes);
+- a read value with length other than 1 returns NSDP result `0x0400` from the
+  p4 get handler with blamed TLV `0xB000`;
+- an invalid port (0, >16, or >port_count) returns NSDP result `0x0500`;
+- a config read failure returns `0x0200` (offline-verified; do not provoke on
+  hardware);
+- on stock or p2 firmware, tag `0xB000` returns `0x0300` (unsupported TLV).
+
+### Verifying p4 port-name writes (`0xB000` set)
+
+The p4 write path was live-tested on a GS116Ev2 on 2026-12-29 following this
+procedure (active image `2.6.0.50p4` on bank A, `2.6.0.50p3` on bank B).
+Observed results:
+
+- the bulk `0xB000` GET returned all 16 stock web UI port descriptions
+  unchanged after flashing p4;
+- an authenticated op=3 write with TLV `0x001a` (auth-v2 token) first and
+  TLV `0xB000` value `[port][temporary-label]` on an empty spare port returned
+  NSDP result `0`, the bulk GET returned the new label, and the stock web UI
+  “Port Description” column showed it;
+- after a web-UI reboot, the label was still present;
+- sending the 1-byte value `[port]` cleared it, the GET returned the 1-byte
+  `[port]` TLV, and the web UI field was blank; after a second reboot it was
+  still empty;
+- the original 16 descriptions were then confirmed byte-for-byte unchanged.
+
+Only run write tests on a bench switch after a full flash backup and after
+`make verify` passes. The stock NSDP write parser requires TLV `0x001a`
+(auth-v2) earlier in the same set request; the `0xB000` value itself is
+`[u8 port][name]` with no auth bytes inside. Use the configured correct
+password/token; never send a deliberately wrong token (three wrong tokens
+trigger the firmware auth lockout). Start with a non-critical port description
+or an empty port.
+
+Procedure (using dragoman's NSDP client or an equivalent authenticated NSDP
+set helper):
+
+1. Read TLV `0x0017` salt and compute the auth-v2 token for the switch MAC and
+   configured password. Build a set request containing the stock auth-v2 TLV
+   `0x001a` preamble followed by TLV `0xB000` value `bytes([port]) + name`
+   (printable ASCII 0x20..0x7e, at most 63 bytes). Check that the reply reports
+   success and no TLV error; a status handler return of `0` maps to success.
+2. Read `0xB000` back over NSDP (bulk and single-port) and check the stock web
+   UI **Status → Port Status** "Port Description" column shows the same name.
+   Verify other ports and config records are unchanged.
+3. Send the identical set value again; the handler should skip the config
+   write and still return success (offline-verified; observe no unexpected
+   error). Then send a different printable name to confirm an update.
+4. Clear the description by sending the 1-byte value `bytes([port])`; read back
+   and confirm a 1-byte `[port]` response and a blank web-UI field.
+5. Reboot the switch (or power-cycle) and read `0xB000` plus the web UI again
+   to confirm the description persisted through the stock `user_cfg` config
+   path (expected from `0xc004ca0c` persistence; record actual observations
+   separately rather than assuming success).
+6. Error-path checks are offline-verified and should not be probed broadly on
+   live hardware: invalid lengths (`0`, `65`) -> handler code `4` / NSDP
+   `0x0400`; invalid port (`0`, `>16`) or non-printable name byte -> handler
+   code `5` / NSDP `0x0500`; config read/write failure -> handler code `2` /
+   NSDP `0x0200`. Do not use invalid auth tokens for negative testing on a
+   live switch.
+
+## Verifying via NSDP and dragoman (p2 auth-v2 and later)
+
+With the switch running the p2 or later patched image and Plus Utility-gated
+NSDP reads allowed, read TLV `0x0015` with the dragoman NSDP client. **The
+request value must be 10 bytes:** `u16 BE start` + the 8-byte auth-v2 token for
+the most recent TLV `0x0017` salt. Make sure the client has learned the switch
+MAC (for example by reading TLV `0x0004`) before computing the token; a client
+with the all-zero MAC produces the wrong token. Use only the configured
+correct password; never send an intentionally wrong token to a live switch
+(three wrong tokens trigger the firmware auth lockout timer).
 
 Example from the dragoman repository, using its virtualenv and placeholder
 credentials (no real password or MACs in the repo):
@@ -198,9 +296,9 @@ PY
 
 On stock firmware (or if NSDP reads are disabled), no TLV `0x0015` rows arrive
 and `mac_table` stays empty; `0x0300`/"not supported" is logged once and the
-inform still succeeds. On p2, auth failures appear as NSDP `0x0d00` (wrong
-token) or `0x0e00` (lockout): wrong-token behavior is verified offline with
-Unicorn/fake responders, not by sending bad tokens to a live switch. The
+inform still succeeds. On p2 or later, auth failures appear as NSDP `0x0d00`
+(wrong token) or `0x0e00` (lockout): wrong-token behavior is verified offline
+with Unicorn/fake responders, not by sending bad tokens to a live switch. The
 backend only queries `0x0015` on GS116Ev2; GS108 models are never probed.
 
 ## FDB semantics on a live network

@@ -48,11 +48,45 @@ class PatchSyntheticTests(unittest.TestCase):
         self.assertIn("c0164a00 <fdb_tlv_get>:", od)
         self.assertIn("jal", od)
 
+        pn = w["port_name_handler"]
+        self.assertIn("handler exact size = 0x130 (304 bytes)",
+                      w["port_name_handler_stdout"])
+        self.assertEqual(len(pn), 304)
+        self.assertEqual(len(pn) % 4, 0)
+        self.assertEqual(
+            fwimage.sha256_bytes(pn),
+            self.manifest["port_name_handler_sha256"])
+        second_pn, _ = sf.build_test_port_name_handler(
+            self.tmp / "handler2" / "port_name_tlv.bin")
+        self.assertEqual(second_pn, pn)
+        pn_od = (self.tmp / "handler" /
+                 "port_name_tlv_get.objdump.txt").read_text()
+        self.assertIn("c0164d00 <port_name_tlv_get>:", pn_od)
+        self.assertIn("jal", pn_od)
+
+        pns = w["port_name_set_handler"]
+        self.assertIn("handler exact size = 0x1f4 (500 bytes)",
+                      w["port_name_set_handler_stdout"])
+        self.assertEqual(len(pns), 500)
+        self.assertEqual(len(pns) % 4, 0)
+        self.assertEqual(
+            fwimage.sha256_bytes(pns),
+            self.manifest["port_name_set_handler_sha256"])
+        second_pns, _ = sf.build_test_port_name_set_handler(
+            self.tmp / "handler2" / "port_name_set_tlv.bin")
+        self.assertEqual(second_pns, pns)
+        pns_od = (self.tmp / "handler" /
+                  "port_name_tlv_set.objdump.txt").read_text()
+        self.assertIn("c0164e30 <port_name_tlv_set>:", pns_od)
+        self.assertIn("jal", pns_od)
+
     def test_build_patch_end_to_end(self):
         w = self.world
         result = build_patch.build_patch(
             w["stock_outer"], w["stock_inner"], w["handler"],
-            self.manifest)
+            self.manifest,
+            port_name_handler=w["port_name_handler"],
+            port_name_set_handler=w["port_name_set_handler"])
         self.assertEqual(result["patched_inner"], w["patched_inner"])
         self.assertEqual(result["patched_outer"], w["patched_outer"])
 
@@ -60,7 +94,16 @@ class PatchSyntheticTests(unittest.TestCase):
         self.assertEqual(
             w["patched_inner"][desc_off:desc_off + 16].hex(),
             "0015004001000000c0164a0000000000")
+        pn_desc_off = fwimage.mconst(
+            self.manifest, "port_name_descriptor_offset")
+        self.assertEqual(
+            w["patched_inner"][pn_desc_off:pn_desc_off + 16].hex(),
+            "b000004003010000c0164d00c0164e30")
         handler_off = fwimage.mconst(self.manifest, "handler_offset")
+        pn_handler_off = fwimage.mconst(
+            self.manifest, "port_name_handler_offset")
+        pns_handler_off = fwimage.mconst(
+            self.manifest, "port_name_set_handler_offset")
         stock_len = len(w["stock_inner"])
         self.assertEqual(
             w["patched_inner"][stock_len:handler_off],
@@ -68,6 +111,23 @@ class PatchSyntheticTests(unittest.TestCase):
         self.assertEqual(
             w["patched_inner"][handler_off:handler_off + len(w["handler"])],
             w["handler"])
+        self.assertEqual(
+            w["patched_inner"][handler_off + len(w["handler"]):pn_handler_off],
+            b"\x00" * (pn_handler_off - handler_off - len(w["handler"])))
+        self.assertEqual(
+            w["patched_inner"][pn_handler_off:
+                                pn_handler_off + len(w["port_name_handler"])],
+            w["port_name_handler"])
+        self.assertEqual(
+            w["patched_inner"][pn_handler_off + len(w["port_name_handler"]):
+                                pns_handler_off],
+            b"\x00" * (pns_handler_off - pn_handler_off -
+                        len(w["port_name_handler"])))
+        self.assertEqual(
+            w["patched_inner"][pns_handler_off:
+                                pns_handler_off +
+                                len(w["port_name_set_handler"])],
+            w["port_name_set_handler"])
 
         info = fwimage.verify_image_header(
             w["patched_inner"], "patched inner")
@@ -76,7 +136,7 @@ class PatchSyntheticTests(unittest.TestCase):
             w["patched_outer"], "patched outer",
             max_payload_len=fwimage.mconst(
                 self.manifest, "max_outer_image_length"))
-        self.assertEqual(outer_info["fields"]["version"], "2.6.0.50p2")
+        self.assertEqual(outer_info["fields"]["version"], "2.6.0.50p4")
         meta = fwimage.parse_gzip_header(w["patched_outer"][0x100:])
         self.assertEqual(meta["mtime"], 0x64522593)
         self.assertEqual(meta["filename"], b"elite.bin")
@@ -84,7 +144,8 @@ class PatchSyntheticTests(unittest.TestCase):
         # Exact inner/outer diff boundaries.
         allowed_inner = (
             set(range(0x74, 0x79)) | set(range(0xDE, 0x100))
-            | set(range(desc_off, desc_off + 16)))
+            | set(range(desc_off, desc_off + 16))
+            | set(range(pn_desc_off, pn_desc_off + 16)))
         diffs = [i for i in range(stock_len)
                  if w["stock_inner"][i] != w["patched_inner"][i]]
         self.assertTrue(diffs)
@@ -115,11 +176,14 @@ class PatchSyntheticTests(unittest.TestCase):
         self.assertEqual(
             (out_dir / "patched_elite.bin").read_bytes(), w["patched_inner"])
         self.assertEqual(
-            (out_dir / "patched_update-2.6.0.50p2.bin").read_bytes(),
+            (out_dir / "patched_update-2.6.0.50p4.bin").read_bytes(),
             w["patched_outer"])
         self.assertEqual(
             (out_dir / "patched_update.bin").read_bytes(), w["patched_outer"])
         self.assertTrue((out_dir / "handler" / "fdb_tlv_get.bin").is_file())
+        self.assertTrue((out_dir / "handler" / "port_name_tlv.bin").is_file())
+        self.assertTrue(
+            (out_dir / "handler" / "port_name_set_tlv.bin").is_file())
 
     def test_build_patch_rejects_bad_inputs(self):
         w = self.world
@@ -127,25 +191,53 @@ class PatchSyntheticTests(unittest.TestCase):
         bad[-1] ^= 1
         with self.assertRaises(fwimage.FirmwareError):
             build_patch.build_patch(
-                bytes(bad), w["stock_inner"], w["handler"], self.manifest)
+                bytes(bad), w["stock_inner"], w["handler"], self.manifest,
+                port_name_handler=w["port_name_handler"],
+                port_name_set_handler=w["port_name_set_handler"])
         bad_inner = bytearray(w["stock_inner"])
         bad_inner[0x200] ^= 1
         with self.assertRaises(fwimage.FirmwareError):
             build_patch.build_patch(
                 w["stock_outer"], bytes(bad_inner), w["handler"],
-                self.manifest)
+                self.manifest,
+                port_name_handler=w["port_name_handler"],
+                port_name_set_handler=w["port_name_set_handler"])
         bad_handler = bytearray(w["handler"])
         bad_handler[0] ^= 1
         with self.assertRaises(fwimage.FirmwareError):
             build_patch.build_patch(
                 w["stock_outer"], w["stock_inner"], bytes(bad_handler),
-                self.manifest)
+                self.manifest,
+                port_name_handler=w["port_name_handler"],
+                port_name_set_handler=w["port_name_set_handler"])
+        bad_port_name_handler = bytearray(w["port_name_handler"])
+        bad_port_name_handler[0] ^= 1
+        with self.assertRaises(fwimage.FirmwareError):
+            build_patch.build_patch(
+                w["stock_outer"], w["stock_inner"], w["handler"],
+                self.manifest,
+                port_name_handler=bytes(bad_port_name_handler),
+                port_name_set_handler=w["port_name_set_handler"])
+        bad_port_name_set_handler = bytearray(w["port_name_set_handler"])
+        bad_port_name_set_handler[0] ^= 1
+        with self.assertRaises(fwimage.FirmwareError):
+            build_patch.build_patch(
+                w["stock_outer"], w["stock_inner"], w["handler"],
+                self.manifest,
+                port_name_handler=w["port_name_handler"],
+                port_name_set_handler=bytes(bad_port_name_set_handler))
         wrong_expected = copy.deepcopy(self.manifest)
         wrong_expected["patched_update_sha256"] = "0" * 64
         with self.assertRaises(fwimage.FirmwareError):
             build_patch.build_patch(
                 w["stock_outer"], w["stock_inner"], w["handler"],
-                wrong_expected)
+                wrong_expected,
+                port_name_handler=w["port_name_handler"],
+                port_name_set_handler=w["port_name_set_handler"])
+        with self.assertRaises(fwimage.FirmwareError):
+            build_patch.build_patch(
+                w["stock_outer"], w["stock_inner"], w["handler"],
+                self.manifest)
 
     def test_verifier_accepts_synthetic_world(self):
         w = self.world
@@ -153,7 +245,9 @@ class PatchSyntheticTests(unittest.TestCase):
         verify_patch.verify_all(
             w["stock_outer"], w["stock_inner"], w["patched_inner"],
             w["patched_outer"], w["handler"], w["expected"], v=v,
-            run_emulation=False)
+            run_emulation=False,
+            port_name_handler=w["port_name_handler"],
+            port_name_set_handler=w["port_name_set_handler"])
         self.assertGreater(v.pass_count, 100)
 
     def test_verifier_rejects_tampering(self):
@@ -166,7 +260,9 @@ class PatchSyntheticTests(unittest.TestCase):
             verify_patch.verify_all(
                 bytes(bad_stock), w["stock_inner"], w["patched_inner"],
                 w["patched_outer"], w["handler"], exp,
-                v=verify_patch.Verifier(verbose=False), run_emulation=False)
+                v=verify_patch.Verifier(verbose=False), run_emulation=False,
+                port_name_handler=w["port_name_handler"],
+                port_name_set_handler=w["port_name_set_handler"])
 
         # Tampered patched inner handler with recomputed header and updated
         # expected inner hash: still rejected (handler embedded mismatch).
@@ -180,12 +276,14 @@ class PatchSyntheticTests(unittest.TestCase):
             verify_patch.verify_all(
                 w["stock_outer"], w["stock_inner"], bytes(bad_inner),
                 w["patched_outer"], w["handler"], exp2,
-                v=verify_patch.Verifier(verbose=False), run_emulation=False)
+                v=verify_patch.Verifier(verbose=False), run_emulation=False,
+                port_name_handler=w["port_name_handler"],
+                port_name_set_handler=w["port_name_set_handler"])
 
         # Tampered outer version with recomputed header and updated expected
         # outer hash: still rejected by version check.
         bad_outer = bytearray(w["patched_outer"])
-        bad_outer[0x10:0x30] = b"2.6.0.50p3".ljust(0x20, b"\x00")
+        bad_outer[0x10:0x30] = b"2.6.0.50p5".ljust(0x20, b"\x00")
         fwimage.update_image_header(
             bad_outer,
             max_payload_len=fwimage.mconst(
@@ -196,7 +294,9 @@ class PatchSyntheticTests(unittest.TestCase):
             verify_patch.verify_all(
                 w["stock_outer"], w["stock_inner"], w["patched_inner"],
                 bytes(bad_outer), w["handler"], exp3,
-                v=verify_patch.Verifier(verbose=False), run_emulation=False)
+                v=verify_patch.Verifier(verbose=False), run_emulation=False,
+                port_name_handler=w["port_name_handler"],
+                port_name_set_handler=w["port_name_set_handler"])
 
         # Tampered descriptor (write flag changed) with recomputed header.
         desc_off = fwimage.mconst(self.manifest, "descriptor_offset")
@@ -210,7 +310,27 @@ class PatchSyntheticTests(unittest.TestCase):
             verify_patch.verify_all(
                 w["stock_outer"], w["stock_inner"], bytes(bad_desc_inner),
                 w["patched_outer"], w["handler"], exp4,
-                v=verify_patch.Verifier(verbose=False), run_emulation=False)
+                v=verify_patch.Verifier(verbose=False), run_emulation=False,
+                port_name_handler=w["port_name_handler"],
+                port_name_set_handler=w["port_name_set_handler"])
+
+        # Tampered port-name descriptor (flags changed) with recomputed
+        # header.
+        pn_desc_off = fwimage.mconst(
+            self.manifest, "port_name_descriptor_offset")
+        bad_pn_desc_inner = bytearray(w["patched_inner"])
+        bad_pn_desc_inner[pn_desc_off + 4] = 0x01
+        fwimage.update_image_header(bad_pn_desc_inner)
+        exp5 = copy.deepcopy(exp)
+        exp5["patched_inner_sha256"] = fwimage.sha256_bytes(
+            bytes(bad_pn_desc_inner))
+        with self.assertRaises(verify_patch.VerificationError):
+            verify_patch.verify_all(
+                w["stock_outer"], w["stock_inner"], bytes(bad_pn_desc_inner),
+                w["patched_outer"], w["handler"], exp5,
+                v=verify_patch.Verifier(verbose=False), run_emulation=False,
+                port_name_handler=w["port_name_handler"],
+                port_name_set_handler=w["port_name_set_handler"])
 
     def test_verifier_cli_rejects_tampered_file(self):
         w = self.world
@@ -222,13 +342,17 @@ class PatchSyntheticTests(unittest.TestCase):
         (paths / "stock_inner.bin").write_bytes(w["stock_inner"])
         (paths / "patched_inner.bin").write_bytes(w["patched_inner"])
         bad_outer = bytearray(w["patched_outer"])
-        bad_outer[0x10:0x30] = b"2.6.0.50p3".ljust(0x20, b"\x00")
+        bad_outer[0x10:0x30] = b"2.6.0.50p5".ljust(0x20, b"\x00")
         fwimage.update_image_header(
             bad_outer,
             max_payload_len=fwimage.mconst(
                 self.manifest, "max_outer_image_length"))
         (paths / "patched_outer.bin").write_bytes(bytes(bad_outer))
         (paths / "handler.bin").write_bytes(w["handler"])
+        (paths / "port_name_handler.bin").write_bytes(
+            w["port_name_handler"])
+        (paths / "port_name_set_handler.bin").write_bytes(
+            w["port_name_set_handler"])
         proc = subprocess.run([
             sys.executable, str(sf.SCRIPTS_DIR / "verify_patch.py"),
             "--manifest", str(manifest_path),
@@ -237,6 +361,9 @@ class PatchSyntheticTests(unittest.TestCase):
             "--patched-inner", str(paths / "patched_inner.bin"),
             "--patched-outer", str(paths / "patched_outer.bin"),
             "--handler", str(paths / "handler.bin"),
+            "--port-name-handler", str(paths / "port_name_handler.bin"),
+            "--port-name-set-handler", str(
+                paths / "port_name_set_handler.bin"),
             "--quiet",
         ], capture_output=True, text=True)
         self.assertNotEqual(proc.returncode, 0)

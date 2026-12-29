@@ -31,6 +31,40 @@ def build_test_handler(out_path: Path) -> tuple[bytes, str]:
     return out_path.read_bytes(), proc.stdout
 
 
+def build_test_port_name_handler(out_path: Path) -> tuple[bytes, str]:
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["PYTHON"] = sys.executable
+    proc = subprocess.run(
+        [
+            str(SCRIPTS_DIR / "build_handler.sh"),
+            str(out_path),
+            str(REPO_ROOT / "src" / "port_name_tlv.S"),
+            str(REPO_ROOT / "src" / "port_name_link.ld"),
+            "port_name_tlv_get",
+        ],
+        check=True, env=env, capture_output=True, text=True)
+    return out_path.read_bytes(), proc.stdout
+
+
+def build_test_port_name_set_handler(out_path: Path) -> tuple[bytes, str]:
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["PYTHON"] = sys.executable
+    proc = subprocess.run(
+        [
+            str(SCRIPTS_DIR / "build_handler.sh"),
+            str(out_path),
+            str(REPO_ROOT / "src" / "port_name_set_tlv.S"),
+            str(REPO_ROOT / "src" / "port_name_set_link.ld"),
+            "port_name_tlv_set",
+        ],
+        check=True, env=env, capture_output=True, text=True)
+    return out_path.read_bytes(), proc.stdout
+
+
 def _make_header(version: str, oem: str, product: str,
                  build_time: str = "2099.01.01 00:00:00") -> bytearray:
     header = bytearray(0x100)
@@ -46,11 +80,13 @@ def _make_header(version: str, oem: str, product: str,
 def make_synthetic_stock(manifest: dict) -> tuple[bytes, bytes]:
     """Return synthetic (stock_outer, stock_inner) valid for the format."""
     desc_off = fwimage.mconst(manifest, "descriptor_offset")
+    pn_desc_off = fwimage.mconst(manifest, "port_name_descriptor_offset")
     size = int(manifest["inner_elite_size"])
     block = bytes(((i * 37 + 11) & 0xFF) for i in range(4096))
     inner = bytearray((block * (size // len(block) + 1))[:size])
     inner[0:0x100] = _make_header("0.0.0.0", "QCA", "QFN_DEMO")
     inner[desc_off:desc_off + 16] = fwimage.STOCK_DESC20
+    inner[pn_desc_off:pn_desc_off + 16] = fwimage.STOCK_DESC21
     fwimage.update_image_header(inner)
     stock_inner = bytes(inner)
     fwimage.verify_image_header(stock_inner, "synthetic stock inner")
@@ -86,8 +122,17 @@ def make_synthetic_world(tmpdir: Path) -> dict:
 
     handler_path = Path(tmpdir) / "handler" / "fdb_tlv_get.bin"
     handler, handler_stdout = build_test_handler(handler_path)
+    port_name_handler_path = Path(tmpdir) / "handler" / "port_name_tlv.bin"
+    port_name_handler, port_name_handler_stdout = (
+        build_test_port_name_handler(port_name_handler_path))
+    port_name_set_handler_path = (
+        Path(tmpdir) / "handler" / "port_name_set_tlv.bin")
+    port_name_set_handler, port_name_set_handler_stdout = (
+        build_test_port_name_set_handler(port_name_set_handler_path))
     patched_inner, _ = fwimage.patch_inner_image(
-        stock_inner, handler, manifest)
+        stock_inner, handler, manifest,
+        port_name_handler=port_name_handler,
+        port_name_set_handler=port_name_set_handler)
     patched_outer, _ = fwimage.build_outer_image(
         stock_outer, patched_inner, manifest)
     manifest["patched_elite_sha256"] = fwimage.sha256_bytes(patched_inner)
@@ -103,4 +148,10 @@ def make_synthetic_world(tmpdir: Path) -> dict:
         "handler": handler,
         "handler_path": handler_path,
         "handler_stdout": handler_stdout,
+        "port_name_handler": port_name_handler,
+        "port_name_handler_path": port_name_handler_path,
+        "port_name_handler_stdout": port_name_handler_stdout,
+        "port_name_set_handler": port_name_set_handler,
+        "port_name_set_handler_path": port_name_set_handler_path,
+        "port_name_set_handler_stdout": port_name_set_handler_stdout,
     }

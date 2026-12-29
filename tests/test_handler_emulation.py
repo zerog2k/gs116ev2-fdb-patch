@@ -241,5 +241,287 @@ class HandlerEmulationTests(unittest.TestCase):
         self.assertGreater(v.pass_count, 950)
 
 
+class PortNameHandlerEmulationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory(prefix="gs116-port-name-emu-")
+        cls.tmp = Path(cls._td.name)
+        cls.manifest = sf.fwimage.load_manifest()
+        cls.handler, cls.build_stdout = sf.build_test_port_name_handler(
+            cls.tmp / "port_name_tlv.bin")
+        cls.handler_vaddr = sf.fwimage.mconst(
+            cls.manifest, "port_name_handler_vaddr")
+        cls.port_count_vaddr = sf.fwimage.mconst(
+            cls.manifest, "port_count_vaddr")
+        cls.config_read_vaddr = sf.fwimage.mconst(
+            cls.manifest, "config_read_vaddr")
+        cls.emu = verify_patch.PortNameEmulator(
+            cls.handler, cls.handler_vaddr, cls.port_count_vaddr,
+            cls.config_read_vaddr)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+
+    def assert_abi(self, r, req):
+        self.assertEqual(r["pc"], r["sentinel"])
+        self.assertEqual(r["sp"], r["init_sp"])
+        self.assertEqual(r["sregs"], r["init_sregs"])
+        self.assertEqual(r["ra"], r["sentinel"])
+        self.assertEqual(r["req"], req)
+        self.assertEqual(r["guard"], b"\xaa" * 0x40)
+
+    def test_all_ports_and_record_lengths(self):
+        names = {
+            1: b"uplink",
+            2: b"rpi-sdr-kraken",
+            3: b"",
+            4: b"A" * 63,
+            6: b"B" * 64,  # no NUL: clamped to 63 bytes
+            16: b"last",
+        }
+        config = self.emu.pack_config(names)
+        for port in range(1, 17):
+            with self.subTest(port=port):
+                req = bytes([port])
+                r = self.emu.execute(req, config=config)
+                self.assert_abi(r, req)
+                self.assertEqual(r["v0"], 0)
+                name = names.get(port, b"")[:63]
+                expected = bytes([port]) + name
+                self.assertEqual(r["out_len"], len(expected))
+                self.assertEqual(r["outbuf"][:r["out_len"]], expected)
+                self.assertEqual(
+                    r["outbuf"][r["out_len"]:],
+                    b"\x00" * (64 - r["out_len"]))
+                self.assertEqual(
+                    r["config_calls"],
+                    [(1039, port * 64, r["config_calls"][0][2])])
+                self.assertEqual(len(r["port_count_calls"]), 1)
+
+    def test_config_read_failure_and_short_config(self):
+        config = self.emu.pack_config({1: b"port1"})
+        req = bytes([1])
+        r = self.emu.execute(req, config=config, config_present=False)
+        self.assert_abi(r, req)
+        self.assertEqual(r["v0"], 2)
+        self.assertEqual(r["out_len"], 1)
+        self.assertEqual(r["outbuf"], b"\x00" * 64)
+        self.assertEqual(len(r["config_calls"]), 1)
+        self.assertEqual(len(r["port_count_calls"]), 1)
+
+        r = self.emu.execute(bytes([16]), config=config)
+        self.assert_abi(r, bytes([16]))
+        self.assertEqual(r["v0"], 0)
+        self.assertEqual(r["out_len"], 1)
+        self.assertEqual(r["outbuf"][:1], b"\x10")
+
+    def test_invalid_lengths_and_ports(self):
+        config = self.emu.pack_config({1: b"port1"})
+        for bad in (0, 2, 10):
+            with self.subTest(req_len=bad):
+                req = bytes([1]) + b"\x00" * max(0, bad - 1)
+                r = self.emu.execute(
+                    req, out_len_init=bad, config=config)
+                self.assertEqual(r["v0"], 4)
+                self.assertEqual(r["out_len"], bad)
+                self.assertEqual(r["outbuf"], b"\x00" * 64)
+                self.assertEqual(r["config_calls"], [])
+                self.assertEqual(r["port_count_calls"], [])
+
+        for port, count in ((0, 16), (17, 16), (9, 8)):
+            with self.subTest(port=port, port_count=count):
+                req = bytes([port])
+                r = self.emu.execute(
+                    req, port_count=count, config=config)
+                self.assertEqual(r["v0"], 5)
+                self.assertEqual(r["out_len"], 1)
+                self.assertEqual(r["outbuf"], b"\x00" * 64)
+                self.assertEqual(r["config_calls"], [])
+
+    def test_full_verifier_port_name_suite(self):
+        v = verify_patch.Verifier(verbose=False)
+        verify_patch.emulate_port_name_handler(v, self.handler)
+        self.assertGreater(v.pass_count, 250)
+
+
+class PortNameSetHandlerEmulationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory(
+            prefix="gs116-port-name-set-emu-")
+        cls.tmp = Path(cls._td.name)
+        cls.manifest = sf.fwimage.load_manifest()
+        cls.handler, cls.build_stdout = (
+            sf.build_test_port_name_set_handler(
+                cls.tmp / "port_name_set_tlv.bin"))
+        cls.handler_vaddr = sf.fwimage.mconst(
+            cls.manifest, "port_name_set_handler_vaddr")
+        cls.port_count_vaddr = sf.fwimage.mconst(
+            cls.manifest, "port_count_vaddr")
+        cls.config_read_vaddr = sf.fwimage.mconst(
+            cls.manifest, "config_read_vaddr")
+        cls.config_write_vaddr = sf.fwimage.mconst(
+            cls.manifest, "config_write_vaddr")
+        cls.emu = verify_patch.PortNameSetEmulator(
+            cls.handler, cls.handler_vaddr, cls.port_count_vaddr,
+            cls.config_read_vaddr, cls.config_write_vaddr)
+        cls.base_names = {
+            1: b"uplink",
+            2: b"rpi-sdr",
+            3: b"keep-me",
+            5: b"port5",
+            16: b"last",
+            17: b"inactive17",
+            24: b"inactive24",
+        }
+        cls.base_config = cls.emu.pack_config(cls.base_names)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+
+    def assert_abi(self, r, req, out_len_init=None):
+        expected_len = len(req) if out_len_init is None else out_len_init
+        self.assertEqual(r["pc"], r["sentinel"])
+        self.assertEqual(r["sp"], r["init_sp"])
+        self.assertEqual(r["sregs"], r["init_sregs"])
+        self.assertEqual(r["ra"], r["sentinel"])
+        self.assertEqual(r["req"], req)
+        self.assertEqual(r["out_len"], expected_len)
+        self.assertEqual(r["outbuf"], b"\x00" * 0x40)
+        self.assertEqual(r["guard"], b"\xaa" * 0x40)
+
+    def run_case(self, req, out_len_init=None, **kwargs):
+        options = {
+            "port_count": 16,
+            "config": self.base_config,
+            "config_present": True,
+            "config_write_ok": True,
+        }
+        options.update(kwargs)
+        if out_len_init is not None:
+            options["out_len_init"] = out_len_init
+        r = self.emu.execute(req, **options)
+        self.assert_abi(r, req, out_len_init)
+        return r
+
+    def test_valid_set_updates_only_target_record(self):
+        req = bytes([2]) + b"new-name"
+        r = self.run_case(req)
+        self.assertEqual(r["v0"], 0)
+        expected = self.emu.pack_config({**self.base_names, 2: b"new-name"})
+        self.assertEqual(r["config_after"], expected)
+        self.assertEqual(
+            r["config_after"][64:128],
+            b"new-name" + b"\x00" * (64 - 8))
+        for port in (1, 3, 5, 16, 17, 24):
+            sl = slice((port - 1) * 64, port * 64)
+            self.assertEqual(r["config_after"][sl], self.base_config[sl])
+        self.assertEqual(len(r["config_read_calls"]), 1)
+        self.assertEqual(r["config_read_calls"][0][0], 1039)
+        self.assertEqual(r["config_read_calls"][0][1], 1536)
+        self.assertEqual(len(r["config_write_calls"]), 1)
+        self.assertEqual(r["config_write_calls"][0][0], 1039)
+        self.assertEqual(r["config_write_calls"][0][1], 1536)
+        self.assertEqual(r["write_payloads"], [expected])
+        self.assertEqual(len(r["port_count_calls"]), 1)
+
+    def test_clear_zeroes_record(self):
+        r = self.run_case(bytes([1]))
+        self.assertEqual(r["v0"], 0)
+        expected = self.emu.pack_config({**self.base_names, 1: b""})
+        self.assertEqual(r["config_after"], expected)
+        self.assertEqual(r["config_after"][:64], b"\x00" * 64)
+        self.assertEqual(len(r["config_write_calls"]), 1)
+        self.assertEqual(r["config_write_calls"][0][1], 1536)
+
+    def test_max_63_byte_name_accepted(self):
+        name = (b" ~" * 32)[:63]
+        req = bytes([4]) + name
+        self.assertEqual(len(req), 64)
+        r = self.run_case(req)
+        self.assertEqual(r["v0"], 0)
+        expected = self.emu.pack_config({**self.base_names, 4: name})
+        self.assertEqual(r["config_after"], expected)
+        self.assertEqual(
+            r["config_after"][3 * 64:4 * 64],
+            name + b"\x00")
+        self.assertEqual(len(r["config_write_calls"]), 1)
+
+    def test_unchanged_record_skips_write(self):
+        req = bytes([2]) + b"rpi-sdr"
+        r = self.run_case(req)
+        self.assertEqual(r["v0"], 0)
+        self.assertEqual(len(r["config_read_calls"]), 1)
+        self.assertEqual(len(r["port_count_calls"]), 1)
+        self.assertEqual(r["config_write_calls"], [])
+        self.assertEqual(r["write_payloads"], [])
+        self.assertEqual(r["config_after"], self.base_config)
+
+    def test_invalid_request_lengths(self):
+        for bad_len, req in ((0, b""), (65, bytes([1]) + b"A" * 64)):
+            with self.subTest(req_len=bad_len):
+                r = self.run_case(req, out_len_init=bad_len)
+                self.assertEqual(r["v0"], 4)
+                self.assertEqual(r["config_read_calls"], [])
+                self.assertEqual(r["config_write_calls"], [])
+                self.assertEqual(r["port_count_calls"], [])
+
+    def test_invalid_ports(self):
+        for port, count in ((0, 16), (17, 16), (9, 8)):
+            with self.subTest(port=port, port_count=count):
+                req = bytes([port]) + b"x"
+                r = self.run_case(req, port_count=count)
+                self.assertEqual(r["v0"], 5)
+                self.assertEqual(r["config_read_calls"], [])
+                self.assertEqual(r["config_write_calls"], [])
+
+    def test_invalid_name_bytes_and_printable_boundaries(self):
+        for bad in (0x1F, 0x7F, 0xFF):
+            with self.subTest(byte=bad):
+                req = bytes([1]) + b"A" + bytes([bad]) + b"B"
+                r = self.run_case(req)
+                self.assertEqual(r["v0"], 5)
+                self.assertEqual(r["config_read_calls"], [])
+                self.assertEqual(r["config_write_calls"], [])
+
+        for idx, name in enumerate((b" ", b"~", b" ~")):
+            with self.subTest(name=name):
+                port = 6 + idx
+                expected = self.emu.pack_config(
+                    {**self.base_names, port: name})
+                r = self.run_case(bytes([port]) + name)
+                self.assertEqual(r["v0"], 0)
+                self.assertEqual(r["config_after"], expected)
+                self.assertEqual(len(r["config_write_calls"]), 1)
+
+    def test_config_read_failure(self):
+        req = bytes([1]) + b"a"
+        r = self.run_case(req, config_present=False)
+        self.assertEqual(r["v0"], 2)
+        self.assertEqual(len(r["config_read_calls"]), 1)
+        self.assertEqual(len(r["port_count_calls"]), 1)
+        self.assertEqual(r["config_write_calls"], [])
+        self.assertEqual(r["config_after"], self.base_config)
+
+    def test_config_write_failure(self):
+        req = bytes([1]) + b"a"
+        r = self.run_case(req, config_write_ok=False)
+        self.assertEqual(r["v0"], 2)
+        self.assertEqual(len(r["config_read_calls"]), 1)
+        self.assertEqual(len(r["config_write_calls"]), 1)
+        self.assertEqual(r["config_write_calls"][0][0], 1039)
+        self.assertEqual(r["config_write_calls"][0][1], 1536)
+        expected = self.emu.pack_config({**self.base_names, 1: b"a"})
+        self.assertEqual(r["write_payloads"], [expected])
+        self.assertEqual(r["config_after"], self.base_config)
+
+    def test_full_verifier_port_name_set_suite(self):
+        v = verify_patch.Verifier(verbose=False)
+        verify_patch.emulate_port_name_set_handler(v, self.handler)
+        self.assertGreater(v.pass_count, 150)
+
+
 if __name__ == "__main__":
     unittest.main()

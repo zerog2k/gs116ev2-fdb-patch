@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Build patched GS116Ev2 V2.6.0.50p2 inner and outer firmware images.
+"""Build patched GS116Ev2 V2.6.0.50p4 inner and outer firmware images.
 
 Outputs (default under build/):
   patched_elite.bin
   patched_update-<patched_version>.bin
   patched_update.bin  (copy of the versioned outer image)
 
-The handler is rebuilt from src/ via scripts/build_handler.sh.
+All three handlers (FDB get, port-name get, port-name set) are rebuilt from
+src/ via scripts/build_handler.sh.
 """
 from __future__ import annotations
 
@@ -28,6 +29,8 @@ def build_patch(
     stock_inner: bytes,
     handler: bytes,
     manifest: dict,
+    port_name_handler: bytes | None = None,
+    port_name_set_handler: bytes | None = None,
 ) -> dict:
     """Apply the patch to stock images and return bytes plus metadata."""
     if fwimage.sha256_bytes(stock_outer) != manifest["outer_bin_sha256"]:
@@ -38,7 +41,8 @@ def build_patch(
         raise fwimage.FirmwareError("stock inner size does not match manifest")
 
     patched_inner, inner_info = fwimage.patch_inner_image(
-        stock_inner, handler, manifest)
+        stock_inner, handler, manifest, port_name_handler=port_name_handler,
+        port_name_set_handler=port_name_set_handler)
     patched_outer, outer_info = fwimage.build_outer_image(
         stock_outer, patched_inner, manifest)
 
@@ -95,9 +99,41 @@ def build_patch(
         "inner_sha256": inner_sha,
         "outer_sha256": outer_sha,
         "handler_sha256": fwimage.sha256_bytes(handler),
+        "port_name_handler_sha256": (
+            fwimage.sha256_bytes(port_name_handler)
+            if port_name_handler is not None else None),
+        "port_name_set_handler_sha256": (
+            fwimage.sha256_bytes(port_name_set_handler)
+            if port_name_set_handler is not None else None),
         "inner_info": inner_info,
         "outer_info": outer_info,
     }
+
+
+def build_handler(output_path: Path, source: str, link_script: str,
+                   entry: str) -> bytes:
+    """Rebuild one handler from tracked source and return its bytes."""
+    fwimage.assert_safe_output(output_path)
+    env = dict(os.environ)
+    env["PYTHON"] = sys.executable
+    proc = subprocess.run(
+        [
+            str(REPO_ROOT / "scripts" / "build_handler.sh"),
+            str(output_path),
+            str(REPO_ROOT / source),
+            str(REPO_ROOT / link_script),
+            entry,
+        ],
+        check=True,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.stdout:
+        print(proc.stdout, end="")
+    if proc.stderr:
+        print(proc.stderr, end="", file=sys.stderr)
+    return output_path.read_bytes()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -122,30 +158,32 @@ def main(argv: list[str] | None = None) -> int:
             raise fwimage.FirmwareError(
                 f"stock inner not found: {stock_inner_path}")
 
-        # Always rebuild the handler from our tracked source.
+        # Always rebuild all handlers from our tracked sources.
         handler_path = out_dir / "handler" / "fdb_tlv_get.bin"
-        fwimage.assert_safe_output(handler_path)
-        env = dict(os.environ)
-        env["PYTHON"] = sys.executable
-        proc = subprocess.run(
-            [
-                str(REPO_ROOT / "scripts" / "build_handler.sh"),
-                str(handler_path),
-            ],
-            check=True,
-            env=env,
-            capture_output=True,
-            text=True,
+        handler = build_handler(
+            handler_path, "src/fdb_tlv_get.S", "src/link.ld", "fdb_tlv_get")
+        port_name_handler_path = out_dir / "handler" / "port_name_tlv.bin"
+        port_name_handler = build_handler(
+            port_name_handler_path,
+            "src/port_name_tlv.S",
+            "src/port_name_link.ld",
+            "port_name_tlv_get",
         )
-        if proc.stdout:
-            print(proc.stdout, end="")
-        if proc.stderr:
-            print(proc.stderr, end="", file=sys.stderr)
-        handler = handler_path.read_bytes()
+        port_name_set_handler_path = (
+            out_dir / "handler" / "port_name_set_tlv.bin")
+        port_name_set_handler = build_handler(
+            port_name_set_handler_path,
+            "src/port_name_set_tlv.S",
+            "src/port_name_set_link.ld",
+            "port_name_tlv_set",
+        )
 
         stock_outer = stock_outer_path.read_bytes()
         stock_inner = stock_inner_path.read_bytes()
-        result = build_patch(stock_outer, stock_inner, handler, manifest)
+        result = build_patch(
+            stock_outer, stock_inner, handler, manifest,
+            port_name_handler=port_name_handler,
+            port_name_set_handler=port_name_set_handler)
 
         inner_out = fwimage.write_generated_output(
             out_dir / "patched_elite.bin", result["patched_inner"])
@@ -162,6 +200,12 @@ def main(argv: list[str] | None = None) -> int:
             f"(patch serial {manifest['patch_serial']})")
         print(
             f"handler: {len(handler)} bytes {result['handler_sha256']}")
+        print(
+            f"port_name_handler: {len(port_name_handler)} bytes "
+            f"{result['port_name_handler_sha256']}")
+        print(
+            f"port_name_set_handler: {len(port_name_set_handler)} bytes "
+            f"{result['port_name_set_handler_sha256']}")
         print(
             f"{inner_out.name}: {len(result['patched_inner'])} bytes "
             f"{result['inner_sha256']}")

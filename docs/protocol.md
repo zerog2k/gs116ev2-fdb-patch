@@ -1,12 +1,16 @@
-# NSDP TLV `0x0015` FDB protocol
+# NSDP TLVs: FDB `0x0015` and port names `0xB000`
 
 Related: [patching guide](patching-guide.md) · [live testing](live-testing.md) ·
 [firmware format](firmware-format.md) · [versioning](versioning.md)
 
-The patch turns the stock dummy TLV `0x0015` (descriptor entry 20 at
-`0xc00a4b60`) into a read-only NSDP TLV that returns the switch FDB/MAC table
-in pages. Entries are raw: all VLANs and both iftype 1 (physical port) and
-iftype 2 (trunk) are included, with no filtering or deduplication in firmware.
+The patch adds two NSDP TLVs. It turns the stock dummy TLV `0x0015`
+(descriptor entry 20 at `0xc00a4b60`) into an authenticated read-only TLV that
+returns the switch FDB/MAC table in pages, and repurposes descriptor entry 21
+(`0xc00a4b70`, stock dummy `0x0016`) as the GS110EMX-compatible read/write
+port-name TLV `0xB000` reading and writing the stock web UI "Port Description"
+records in config item 1039. FDB entries are raw: all VLANs and both iftype 1
+(physical port) and iftype 2 (trunk) are included, with no filtering or
+deduplication in firmware.
 
 The patch targets the shared Netgear **JGS516PE_GS116Ev2** firmware image. It was tested
 on **GS116Ev2**; **JGS516PE** is expected to be firmware-identical but **untested** on that
@@ -162,6 +166,134 @@ backend uses a seen-key/duplicate check while paging.
   backend retains the last good `mac_table`, logs once per error condition,
   and resumes when reads succeed.
 - Access control combines the switch's existing **Plus Utility** NSDP gate
-  with the p2 **NSDP auth-v2 token** requirement for TLV `0x0015`; NSDP itself
-  remains plaintext UDP on the LAN (see
+  with the p2 **NSDP auth-v2 token** requirement for TLV `0x0015`; p4 `0xB000`
+  writes additionally rely on the stock write parser's auth-v2 TLV `0x001a`
+  preamble. NSDP itself remains plaintext UDP on the LAN (see
   [security-and-licensing.md](security-and-licensing.md)).
+
+## Port-name TLV `0xB000` (p3 read, p4 read/write)
+
+Descriptor entry 21 at `0xc00a4b70` / file offset `0xa4b70` is repurposed from
+the stock write-only dummy `0x0016` to:
+
+```text
+b000 0040 0300 0000 c0164d00 c0164e30
+```
+
+- `id = 0xB000` (GS110EMX-compatible `PORT_NAME`)
+- `f2 = 0x0040`
+- `flags = 0x03` (read and write allowed)
+- `get_type = 0x01` (per-port bulk dispatch)
+- `get_handler = 0xc0164d00` (`port_name_tlv_get`, 304 bytes / `0x130`)
+- `set_handler = 0xc0164e30` (`port_name_tlv_set`, 500 bytes / `0x1f4`)
+
+p3 used the same descriptor location with `flags = 0x01` and no set handler,
+so writes were rejected by stock dispatch and `0xB000` was read-only. p4 adds
+the set handler and enables the write flag.
+
+### Read request
+
+- **Bulk read:** `READ_REQUEST` with TLV `0xB000` and length `0`. Because
+  `get_type = 0x01`, `__tlv_get_bulk` (`0xc0042fac`) calls the handler once
+  per port `1..port_count` (`0xc0031a64`; 16 on GS116Ev2/JGS516PE), passing a
+  1-byte request value equal to the port number.
+- **Single-port read:** TLV `0xB000` with a 1-byte value equal to the port
+  number (`1..16`). The get dispatcher calls the single handler once when the
+  request value is non-empty.
+
+The get handler requires request length exactly `1`; any other length returns
+handler error code `4` (TLV length error). The port must be `1..port_count`
+and at most `16`; invalid ports return handler error code `5` (TLV value
+error). Both fail without touching `out_len` or the output buffer. A failed
+config read returns handler error code `2` without an empty-[port] fallback.
+
+### Read response
+
+Each returned TLV `0xB000` value is:
+
+```text
+u8  port            1..16
+u8  description[]   stock web "Port Description" bytes, 0..63 bytes, no NUL
+```
+
+- A bulk request returns one TLV per port, 16 TLVs on GS116Ev2/JGS516PE.
+- An empty description is a 1-byte TLV containing only the port byte, matching
+  the GS110EMX observation (`Tag.PORT_NAME = 0xB000` in the mithro NSDP
+  libraries).
+- Maximum value length is `1 + 63 = 64` bytes, exactly the `__tlv_get_one`
+  output buffer (`0x40` bytes).
+
+### Write request (p4)
+
+An NSDP set request for TLV `0xB000` carries a value of 1..64 bytes:
+
+```text
+u8  port            1..16
+u8  name[len-1]     0..63 printable ASCII bytes (0x20..0x7e)
+```
+
+- Length `1` (`[port]` only) clears the port description.
+- Length `2..64` sets a 1..63-byte description. Maximum value length is 64
+  bytes (`0x40`), matching the descriptor `f2` and output buffer metadata.
+- Invalid value length (`0` or `> 64`) returns handler code `4` (TLV length
+  error).
+- `port = 0`, `port > port_count`, or `port > 16` returns handler code `5`
+  (TLV value error).
+- Any name byte outside printable ASCII `0x20..0x7e` returns handler code `5`.
+- A failed config read or config write returns handler code `2`.
+- The set handler never modifies `out_len` or the 64-byte scratch/output
+  buffer; it returns `0` on success (including when the record was already
+  identical and the flash write was skipped). The handler emits no response
+  value of its own; success is indicated by the NSDP set result derived from
+  this zero return.
+
+**Authentication:** the set handler does not parse auth data and no auth-v2
+token belongs inside the `0xB000` value. The stock NSDP write parser requires
+TLV `0x001a` (auth-v2) earlier in the same NSDP set request and validates it
+through `0xc0045764` before invoking descriptor set handlers; a request without
+that valid preamble is rejected by stock firmware before `port_name_tlv_set`
+runs. Reads remain unauthenticated like stock read TLVs and are gated only by
+the Plus Utility NSDP setting.
+
+Handler return codes map through the NSDP dispatch to the usual error results:
+`4` -> NSDP result `0x0400` (length error), `5` -> `0x0500` (value error), and
+`2` -> `0x0200` (config failure), blamed on TLV `0xB000`. The mapping follows
+the stock dispatch convention and is verified offline. Successful set/clear
+writes and reboot persistence were live-tested on GS116Ev2; the error paths
+were not live-probed.
+
+### Data source and persistence
+
+The data source is config item **1039 (`0x040f`)**, a 1536-byte blob of
+24 × 64-byte NUL-terminated records; port `p` is at `(p - 1) * 64`. The stock
+web UI reads and writes the same config item via `0xc004c8dc` (read) and
+`0xc004ca0c` (write) and caps the description at 63 characters.
+
+- **Read:** the get handler zeroes the target 64-byte stack record, calls
+  `0xc004c8dc(1039, buf, port * 64)`, stops at NUL or 63 bytes, and emits
+  `[port][description]`. A failed config read returns handler error `2`.
+- **Write:** the set handler zeroes a 1536-byte stack buffer, calls
+  `0xc004c8dc(1039, buf, 1536)`, computes the target record, and compares the
+  existing NUL-terminated record with the requested name. If identical, it
+  skips the write and returns `0` (avoiding unnecessary flash wear). Otherwise
+  it zeroes all 64 record bytes, copies the name bytes (leaving the trailing
+  NUL), and calls `0xc004ca0c(1039, buf, 1536)`. This is the same config write
+  API used by the stock web handler; the stock group-index-1 write callback
+  (`0xc0042980`) persists writes to `user_cfg`. Live validation on GS116Ev2
+  V2.6.0.50p4 set a spare port description, read it back over NSDP and the
+  stock web UI, rebooted and saw it persist; clearing it with a 1-byte value
+  also persisted across a reboot, and the original descriptions were restored.
+  The stock config write path handles the actual flash erase/program, and each
+  change rewrites the full 1536-byte config item; repeated identical writes are
+  suppressed by the handler.
+
+Response capacity: at maximum name length, 16 TLVs use
+`16 * (4 + 64) = 1088` bytes, below the `0x5c0` (1472-byte) NSDP response
+buffer cap and the append guard `current + value_len + 8 <= 0x5c0`.
+
+Stock V2.6.0.50 without the patch has no `0xB000` descriptor and returns
+`0x0300` (unsupported TLV, blamed `0xB000`), so clients should treat that as
+"port names unavailable" and continue with port numbers. The stock config
+backup/restore format also uses tag `0xB000` for port descriptions, but there
+the value is only the description string (no port byte); do not confuse that
+format with the NSDP wire format.

@@ -121,8 +121,10 @@ and zero byte `0xff`.
 - Payload maximum `image_length <= 0xbff00` (`image_a`/`image_b` partition
   size `0xc0000` minus the `0x100` header).
 - Outer total file length must equal `0x100 + image_length` and fit `0xc0000`.
-- Inner free space after stock end `0x1649fc`; the handler is linked at
-  `0x164a00` (see [patching-guide.md](patching-guide.md)).
+- Inner free space after stock end `0x1649fc`; the FDB handler is linked at
+  `0x164a00`, the port-name get handler at `0x164d00`, and the port-name set
+  handler at `0x164e30` (see [patching-guide.md](patching-guide.md)). The
+  patched inner image is `0x165024` bytes.
 
 ## Gzip payload format
 
@@ -244,7 +246,10 @@ and the checker at `0xc0050c14`.
 `0x07d2`, 64 bytes), board MAC (tag `0x07d0`), and serial (tag `0x07d7`).
 `user_cfg` v0/v1 contain user configuration and credentials-like data; never
 commit or dump these values. Full struct layouts/values were analysed offline
-and are intentionally not reproduced here.
+and are intentionally not reproduced here. One user-config item used by the
+patch is item **1039 (`0x040f`)**, a 1536-byte blob of 24 × 64-byte
+NUL-terminated per-port descriptions, read/written through `0xc004c8dc` /
+`0xc004ca0c`.
 
 ## Stock web upgrade validation vs normal boot path
 

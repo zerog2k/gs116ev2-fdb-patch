@@ -76,7 +76,7 @@ requests==2.34.2
 | `python3` + venv | Build, extraction, patch-rebuild, verification, and test scripts |
 | `make`, `unzip`, `curl`, `ca-certificates` | Top-level workflows, extracting the official zip, and downloading it over verified TLS |
 | `capstone==6.0.0a11` | Disassemble the handler and verify instruction count/addresses/branch targets/ABI |
-| `unicorn==2.1.4` | Emulate the handler with synthetic auth (`0xc0045764`) and `fdb_mac_getnext` stubs to test auth-v2 ABI/errors, paging, filters, fallback, and register/stack preservation |
+| `unicorn==2.1.4` | Emulate the handlers with synthetic auth (`0xc0045764`), `fdb_mac_getnext`, port-count, config-read and config-write stubs to test auth-v2 ABI/errors, paging, filters, fallback, port-name get/set, and register/stack preservation |
 | `keystone-engine==0.9.2` | Assemble small MIPS snippets for synthetic/emulation tests |
 | `pwntools==4.15.1` | MIPS ELF/binary helpers in tests and verification tooling |
 | `pyserial==3.5` | Optional live UART console/CLI helpers (see [live-testing.md](live-testing.md)) |
@@ -107,34 +107,44 @@ variables: `PYTHON` (default `python3`), `FIRMWARE` (local official ZIP),
 | `make help` | List available targets and variables | Usage text |
 | `make fetch` | Download the official V2.6.0.50 ZIP into `build/cache/`, verify pinned hashes against `firmware/manifest.json`, extract the stock outer image to `build/JGS516PE_GS116Ev2_V2.6.0.50.bin`; pass `FIRMWARE=/path/to.zip` to avoid network | Verified stock outer image in `build/` |
 | `make extract` | Validate the stock outer image and extract/verify the inner image | Writes `build/elite.bin` (1,460,732 bytes, pinned hash verified) |
-| `make build` | Assemble the handler, patch descriptor entry 20, append the handler, rebuild inner and outer headers/gzip into `build/` | Prints handler/inner/outer sizes and hashes; writes `build/handler/fdb_tlv_get.bin`, `build/patched_elite.bin`, `build/patched_update-2.6.0.50p2.bin`, and a generic copy `build/patched_update.bin` |
-| `make verify` | Run offline verification of headers, HMACs, checksums, gzip round-trip, descriptor bytes, handler disassembly, and Unicorn behavior | Individual `PASS` checks followed by an `ALL ... CHECKS PASSED` summary (the reference verifier runs 1123 checks) |
+| `make build` | Assemble all three handlers, patch descriptor entries 20 and 21 (entry 21 read+write), append the handlers with zero gaps, rebuild inner and outer headers/gzip into `build/` | Prints handler/inner/outer sizes and hashes; writes `build/handler/fdb_tlv_get.bin`, `build/handler/port_name_tlv.bin`, `build/handler/port_name_set_tlv.bin`, `build/patched_elite.bin`, `build/patched_update-2.6.0.50p4.bin`, and a generic copy `build/patched_update.bin` |
+| `make verify` | Run offline verification of headers, HMACs, checksums, gzip round-trip, descriptor bytes, handler disassembly, and Unicorn behavior for all three handlers | Individual `PASS` checks followed by an `ALL ... CHECKS PASSED` summary (the reference verifier runs 1638 checks) |
 | `make test` | Run synthetic unit tests only (no stock firmware/network required): `python3 -m unittest discover -s tests -v` | Tests pass; suitable for CI |
 | `make integration` | Run `fetch extract build verify` against the real stock V2.6.0.50 image; accepts `FIRMWARE=/path/to/official.zip` for offline input | End-to-end build/verification result |
 | `make guard` | Run `scripts/check_no_firmware.py` to fail if firmware/binary artifacts are tracked/staged | Passes with no prohibited files |
 | `make clean` | Remove generated `build/`, `cache/`, `dist/`, `out/` directories (never tracked) | Working tree clean of generated binaries |
 
-Reference outputs with the current 760-byte (`0x2f8`) auth-v2 handler and
-stock V2.6.0.50 input (hashes pinned in `firmware/manifest.json`):
+Reference outputs with the current 760-byte (`0x2f8`) auth-v2 FDB handler,
+304-byte (`0x130`) port-name get handler, 500-byte (`0x1f4`) port-name set
+handler, and stock V2.6.0.50 input (hashes pinned in
+`firmware/manifest.json`):
 
 | Output | Size | SHA-256 |
 |---|---:|---|
-| `build/handler/fdb_tlv_get.bin` | 760 bytes | `517b106c066eb99a8fea455e38c32c1eeb903393fb6b754c7c7bb31040aa4638` |
-| `build/patched_elite.bin` | 1,461,496 bytes (`0x164cf8`) | `0503ba2d8b9133b346061153c7044f53c878fa014ee282b97c9d4f68ff5a8134` |
-| `build/patched_update-2.6.0.50p2.bin` (and `build/patched_update.bin`) | 383,337 bytes (`0x5d969`) | `be80aedaeff5964c0726b2947c8d28de6343ef8b461476771c52115eae975137` |
+| `build/handler/fdb_tlv_get.bin` | 760 bytes (`0x2f8`) | `517b106c066eb99a8fea455e38c32c1eeb903393fb6b754c7c7bb31040aa4638` |
+| `build/handler/port_name_tlv.bin` | 304 bytes (`0x130`) | `7b7e535abaa1c5d89b21cb670981865f8e4abf55198c60369367674942f8e564` |
+| `build/handler/port_name_set_tlv.bin` | 500 bytes (`0x1f4`) | `77ca53a1f9fefcf25cdde495ba680af998f0d1ec8a0505943f0dbad55a292ae2` |
+| `build/patched_elite.bin` | 1,462,308 bytes (`0x165024`) | `905d37011bf88a29c73eada2ddc9534a48733fd186d851759288bb8c9134eba4` |
+| `build/patched_update-2.6.0.50p4.bin` (and `build/patched_update.bin`) | 383,747 bytes (`0x5db03`) | `070fa46a56df9bdcf8ac2d6956e9cc54190a768e7ba4f3bf63f14baa45658f7a` |
 
-The outer image version is `2.6.0.50p2` (the reference source tests used the
-unversioned `2.6.0.50` outer hash; this repository changes the outer header
-version to the final custom version), and fits the `0xc0000` image partition
-(`image_length <= 0xbff00`). The p2 handler requires a 10-byte request (u16
-start + 8-byte auth-v2 token) and calls firmware auth handler `0xc0045764`.
+The outer image version is `2.6.0.50p4`, and fits the `0xc0000` image
+partition (`image_length <= 0xbff00`). The FDB handler (`0xc0164a00`) requires
+a 10-byte request (u16 start + 8-byte auth-v2 token) and calls firmware auth
+handler `0xc0045764`. The port-name get handler (`0xc0164d00`, 304 bytes)
+reads config item 1039 via `0xc004c8dc` and exposes one `0xB000` TLV per port.
+The port-name set handler (`0xc0164e30`, 500 bytes) validates 1..64-byte
+`[port][name]` requests, reads/writes config item 1039 via `0xc004c8dc` /
+`0xc004ca0c` (1536-byte full writes), and skips writes for unchanged records.
+NSDP `0xB000` writes require the stock auth-v2 TLV `0x001a` preamble earlier
+in the same set request.
 
 The outer build is deterministic: gzip uses raw deflate level 9, fixed header
 `1f 8b 08 08`, mtime `0x64522593`, XFL `0x00`, OS `0x03`, and filename
 `elite.bin`; inner and outer headers are recomputed from the exact payload.
 Repeated builds with the same inputs/toolchain must produce identical hashes.
-The build script verifies all three output hashes against
-`firmware/manifest.json` and fails on any mismatch.
+The build script verifies all five output hashes (three handlers, patched
+inner, patched outer) against `firmware/manifest.json` and fails on any
+mismatch.
 
 ## Offline `--firmware` usage
 
@@ -182,12 +192,15 @@ python3 scripts/verify_patch.py
 sh scripts/build_handler.sh /tmp/out/fdb_tlv_get.bin
 ```
 
-`scripts/build_handler.sh [OUTPUT_BIN]` defaults to
-`build/handler/fdb_tlv_get.bin` (relative to repo root) and writes its
-intermediates (`.o`, `.elf`, `.objdump.txt`) next to that file.
-`scripts/build_patch.py` rebuilds the handler from `src/fdb_tlv_get.S` into
-`build/handler/fdb_tlv_get.bin` and accepts `--out-dir`, `--stock-outer`, and
-`--stock-inner` overrides.
+`scripts/build_handler.sh [OUTPUT_BIN] [SOURCE] [LINK_SCRIPT] [ENTRY]`
+defaults to `build/handler/fdb_tlv_get.bin` / `src/fdb_tlv_get.S` /
+`src/link.ld` / `fdb_tlv_get` and writes its intermediates (`.o`, `.elf`,
+`.objdump.txt`) next to that file. The port-name get handler is built with
+`src/port_name_tlv.S`, `src/port_name_link.ld`, and `port_name_tlv_get`; the
+port-name set handler is built with `src/port_name_set_tlv.S`,
+`src/port_name_set_link.ld`, and `port_name_tlv_set`. `scripts/build_patch.py`
+rebuilds all three handlers into `build/handler/` and accepts `--out-dir`,
+`--stock-outer`, and `--stock-inner` overrides.
 
 Script names and target wrappers are described in the repository layout; the
 canonical entry point is `make integration` (or `make fetch && make extract &&
